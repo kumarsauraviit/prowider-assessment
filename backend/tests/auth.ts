@@ -134,6 +134,34 @@ try {
   assert.notEqual(loginCookie, cookie);
   assert.equal((await request('/api/auth/me', { cookie: loginCookie })).status, 200);
 
+  // Provider association: link, reject unknown provider, reject anonymous, unlink.
+  const linkProvider = await request('/api/account/provider', {
+    method: 'PATCH',
+    cookie: loginCookie,
+    body: JSON.stringify({ providerId: 3 }),
+  });
+  assert.equal(linkProvider.status, 200);
+  assert.equal(linkProvider.body.user.providerId, 3);
+  assert.equal((await request('/api/auth/me', { cookie: loginCookie })).body.user.providerId, 3);
+  const unknownProvider = await request('/api/account/provider', {
+    method: 'PATCH',
+    cookie: loginCookie,
+    body: JSON.stringify({ providerId: 999 }),
+  });
+  assert.equal(unknownProvider.status, 404);
+  const anonymousProviderLink = await request('/api/account/provider', {
+    method: 'PATCH',
+    body: JSON.stringify({ providerId: 3 }),
+  });
+  assert.equal(anonymousProviderLink.status, 401);
+  const unlinkProvider = await request('/api/account/provider', {
+    method: 'PATCH',
+    cookie: loginCookie,
+    body: JSON.stringify({ providerId: null }),
+  });
+  assert.equal(unlinkProvider.status, 200);
+  assert.equal(unlinkProvider.body.user.providerId, null);
+
   // Account email history is authenticated and shows the welcome email.
   const emailsAnon = await request('/api/account/emails');
   assert.equal(emailsAnon.status, 401);

@@ -46,11 +46,14 @@ model Enquiry {
   description String
   serviceId   Int
   service     Service      @relation(fields: [serviceId], references: [id])
+  userId      String?
+  user        User?        @relation(fields: [userId], references: [id], onDelete: SetNull)
   status      String       @default("Pending")
   reason      String?
   createdAt   DateTime     @default(now())
   assignments Assignment[]
   @@id([mobile, serviceId])
+  @@index([userId])
 }
 
 model Assignment {
@@ -119,10 +122,12 @@ model User {
   email        String     @unique
   passwordHash String
   role         String     @default("USER")
+  providerId   Int?       @unique
   createdAt    DateTime   @default(now())
   updatedAt    DateTime   @updatedAt
   sessions     Session[]
   emails       EmailLog[]
+  enquiries    Enquiry[]
 }
 
 model Session {
@@ -144,6 +149,7 @@ model EmailLog {
   to        String
   subject   String
   template  String
+  payload   Json?
   status    String    @default("PENDING")
   attempts  Int       @default(0)
   lastError String?

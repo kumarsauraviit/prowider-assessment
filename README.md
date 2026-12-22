@@ -59,10 +59,15 @@ through the protected `/api/email-relay` route on Vercel, which sends over the c
   Socket.IO requires a short-lived HMAC realtime token obtained from `/api/realtime-token`. The `/account`
   page shows the signed-in profile and email history.
 - **BullMQ email service** - registration writes a welcome `EmailLog` row and enqueues it in Redis via
-  BullMQ; `/account` can queue a test email and list delivery history/status. A BullMQ worker (started by
-  the notification worker or inside the API when `RUN_WORKERS=true`) delivers jobs with retries and
-  exponential backoff, then updates `EmailLog` / `Notification` rows. Failed account emails can be retried
-  from `/account`.
+  BullMQ; submitting an enquiry queues an `enquiry-received` confirmation to the submitting user's
+  **registered account email**; `/account` can queue a test email and list delivery history/status. A
+  BullMQ worker (started by the notification worker or inside the API when `RUN_WORKERS=true`) delivers
+  jobs with retries and exponential backoff, then updates `EmailLog` / `Notification` rows. Failed account
+  emails can be retried from `/account`.
+- **Registered-email provider notifications** - each account can be linked to one provider (Provider 1–8)
+  from `/account`. Provider lead emails are sent to the registered email of the user linked to that
+  provider; `PROVIDER_EMAILS` is only an optional static fallback. Each provider can be linked to one
+  account, so different registered users can receive different providers' leads.
 - **Subscription and payment confirmation** – pending payment creation, Razorpay TEST Checkout order,
   HMAC signature validation, captured-payment verification, idempotent activation, quota reset to 10,
   failed-payment handling and payment event history.
@@ -216,7 +221,7 @@ The Next.js server proxies `/api/*` to `BACKEND_URL` (default `http://127.0.0.1:
 | `REDIS_URL` | Yes for BullMQ | Redis connection used by the email queue and worker, e.g. `redis://127.0.0.1:6379`. Without it, user emails stay `PENDING` and provider notifications use the direct polling fallback |
 | `SMTP_USER`, `SMTP_PASS` | Yes for email | SMTP account used by welcome/test emails and provider notifications. For Gmail use a 16-character App Password |
 | `SMTP_HOST`, `SMTP_PORT`, `NOTIFICATION_FROM` | Optional | Defaults: `smtp.gmail.com`, `587`, `SMTP_USER` |
-| `PROVIDER_EMAILS` | Optional | JSON providerId → email mapping, e.g. `{"1":"provider1@example.com"}`. Leave empty to pause provider lead emails while user account emails still work |
+| `PROVIDER_EMAILS` | Optional | Static fallback JSON providerId → email mapping (e.g. `{"1":"provider1@example.com"}`). Registered users linked to a provider on `/account` take priority and receive provider lead emails at their registered email. Leave empty to use registered provider users only |
 | `EMAIL_RELAY_URL`, `EMAIL_RELAY_KEY` | Optional | When both are set, the BullMQ worker posts mail to this HTTPS relay instead of opening SMTP connections (used on Railway Free, where outbound SMTP is blocked) |
 | `APP_URL` | Optional | Public frontend origin used in account email links, e.g. `https://prowider-frontend.vercel.app` |
 | `SESSION_TTL_DAYS` | Optional | Login session lifetime in days (default `7`, maximum `90`) |
@@ -263,8 +268,10 @@ If a cookie is stale/invalid, the first API call returns `401` and the client re
   protected dashboard.
 - **`/login`** - verifies email/password and starts a new database-backed session. **Sign out** in the
   sidebar or `/account` deletes the session and clears the cookie.
-- **`/account`** - protected account page. Shows profile details, a **Send test email** button and email
-  delivery history with status, attempts, retry button for failed emails, and last error.
+- **`/account`** - protected account page. Shows profile details, a **Provider lead email** section to
+  link the account to Provider 1–8 (provider lead emails then go to the registered email), a **Send test
+  email** button, and email delivery history (`welcome`, `test`, `enquiry-received`) with status,
+  attempts, retry button for failed emails, and last error.
 - **`/request-service`** - public enquiry form. All fields are required and validated on the client and
   server. A successful response shows the enquiry ID, status (`Registered` or `Pending` with reason) and a
   link to the live dashboard. Duplicate mobile + service shows an error.
@@ -298,6 +305,7 @@ with `scrypt` and never returned in responses.
 | `GET /api/account/emails` | Authenticated. Returns the latest 25 account `EmailLog` entries with `status` (`PENDING` / `QUEUED` / `SENT` / `FAILED`), `attempts`, `lastError`, `sentAt`, `createdAt`. |
 | `POST /api/account/test-email` | Authenticated. Queues a test email to the signed-in user's email through BullMQ (`202 { queued, email, message }`). Returns `503` if SMTP is not configured. |
 | `POST /api/account/emails/:id/retry` | Authenticated. Resets a failed/pending email for this user to `PENDING`, queues it again on BullMQ and returns `202 { queued, message }`. Another user's email returns `404`. |
+| `PATCH /api/account/provider` | Authenticated. Body `{ "providerId": 1 }` or `{ "providerId": null }`. Links the account to one provider (or unlinks it) so that provider's lead notifications go to this user's registered email. Returns `200 { user, message }`, `404` for an unknown provider, or `409` if another account already owns that provider. |
 | `GET /api/realtime-token` | Authenticated. Returns a short-lived HMAC-signed `{ token, expiresAt }` used in the Socket.IO handshake `auth.token`. |
 
 ### Authenticated endpoints
@@ -389,9 +397,10 @@ Models in `backend/prisma/schema.prisma`:
   - Service 1: mandatory Provider 1; rotation pool 2,3,4 (two selected)
   - Service 2: mandatory Provider 5; rotation pool 6,7,8 (two selected)
   - Service 3: mandatory Providers 1 and 4; rotation pool 2,3,5,6,7,8 (one selected)
-- **`Enquiry`** – `id` unique cuid, `customer`, `mobile`, `city`, `description`, `serviceId`, `status`
-  (`Pending` / `Registered`), `reason`, `createdAt`. Composite primary key `(mobile, serviceId)` enforces
-  the duplicate rule at database level; simultaneous duplicates fail with a unique violation.
+- **`Enquiry`** – `id` unique cuid, `customer`, `mobile`, `city`, `description`, `serviceId`, optional
+  `userId` (the signed-in user who submitted it, `ON DELETE SET NULL`), `status` (`Pending` /
+  `Registered`), `reason`, `createdAt`. Composite primary key `(mobile, serviceId)` enforces the duplicate
+  rule at database level; simultaneous duplicates fail with a unique violation.
 - **`Assignment`** – links an enquiry to a provider with `receivedAt`; unique
   `(enquiryId, providerId)` prevents assigning the same lead to the same provider twice. A unique
   `assignmentId` on `Notification` gives each assignment one notification job.
@@ -407,12 +416,13 @@ Models in `backend/prisma/schema.prisma`:
   (`PENDING` / `QUEUED` / `SENT` / `FAILED`), `attempts`, `lastError`, `queuedAt` (set when claimed for
   BullMQ delivery and cleared on completion/failure).
 - **`User`** – account record: `id`, `name`, unique `email`, `passwordHash` (scrypt salt + hash), `role`
-  (default `USER`), timestamps; relations to `Session` and `EmailLog`.
+  (default `USER`), optional unique `providerId` (links the account to one provider for provider lead
+  emails), timestamps; relations to `Session`, `EmailLog` and submitted `Enquiry` rows.
 - **`Session`** – database-backed login session: `id`, unique `tokenHash` (SHA-256 of the random cookie
   token; the raw token is never stored), `userId`, `expiresAt`, `createdAt`; cascades on user delete.
 - **`EmailLog`** – user email job/history: `id`, optional `userId`, `to`, `subject`, `template`
-  (`welcome` / `test`), `status` (`PENDING` / `QUEUED` / `SENT` / `FAILED`), `attempts`, `lastError`,
-  `sentAt`, timestamps.
+  (`welcome` / `test` / `enquiry-received`), optional `payload` JSON (enquiry summary), `status`
+  (`PENDING` / `QUEUED` / `SENT` / `FAILED`), `attempts`, `lastError`, `sentAt`, timestamps.
 
 Migrations live in `backend/prisma/migrations/` and are applied with `prisma migrate deploy`; seeding is
 idempotent (`upsert`) so data remains intact across restarts.
@@ -512,10 +522,13 @@ when `RUN_WORKERS=true`) polls pending/failed notifications every 60 seconds:
    60-second poller cannot claim it again and send a duplicate email; only the final failed attempt marks
    it `FAILED` (and clears `queuedAt`). Missing provider addresses (`PROVIDER_EMAILS`) and SMTP errors are
    recorded the same way.
-3. `PROVIDER_EMAILS` is a JSON map of provider ID to recipient email, e.g.
-   `{"1":"owner@example.com",...,"8":"owner@example.com"}`. The live demo maps all eight providers to the
-   owner's inbox so every new enquiry produces three provider notification emails; replace these with the
-   real provider addresses when available.
+3. Provider notification recipient resolution: the worker first looks for a **registered user linked to
+   the assignment's provider** (`User.providerId == providerId`) and sends to that user's registered
+   email. If nobody is linked, it falls back to `PROVIDER_EMAILS[providerId]` (optional static JSON). If
+   neither exists, the notification is marked `FAILED` with `attempts = 5` and a clear message without
+   wasting retries; after linking an account to that provider, **Retry failed notifications** in
+   `/test-tools` requeues it and delivery succeeds. This is why provider emails no longer all go to a
+   single hard-coded owner address.
 4. Failed notifications (after all retries) can be requeued from `/test-tools` or via
    `POST /api/test-tools/notifications/retry`; retrying resets only delivery fields (`FAILED` → `PENDING`,
    `attempts = 0`, `lastError = null`) and never creates assignments, modifies quotas or duplicates leads.
@@ -523,11 +536,13 @@ when `RUN_WORKERS=true`) polls pending/failed notifications every 60 seconds:
 5. Without `REDIS_URL` (local development or isolated tests) the same loop uses the original direct
    SMTP path as a fallback.
 
-**Account emails.** Registration and `/account` create an `EmailLog` row first, then enqueue a BullMQ job
-with a stable job ID `email-<logId>`. The worker processes `user-welcome` and `user-test` jobs, updates
-the log to `SENT`/`FAILED`, and allows retrying failed logs via `POST /api/account/emails/:id/retry`.
-Rows left `PENDING` during a Redis outage are re-enqueued by the notification loop's
-`flushPendingEmailLogs()` pass. A stable `Message-ID` is included per job.
+**Account emails.** Registration, enquiry submission and `/account` create an `EmailLog` row first, then
+enqueue a BullMQ job with a stable job ID `email-<logId>`. `welcome`, `test` and `enquiry-received`
+(the submitting user's registered email, listing customer, service, city, status and assigned providers)
+are always addressed to the account's own registered `email`; the worker updates the log to
+`SENT`/`FAILED` and failed logs can be retried via `POST /api/account/emails/:id/retry`. Rows left
+`PENDING` during a Redis outage are re-enqueued by the notification loop's `flushPendingEmailLogs()` pass.
+A stable `Message-ID` is included per job.
 
 **Delivery path on free-tier hosting.** Railway Free blocks outbound SMTP ports (25/465/587/2525), so the
 production BullMQ worker does not open SMTP directly. When `EMAIL_RELAY_URL` and `EMAIL_RELAY_KEY` are

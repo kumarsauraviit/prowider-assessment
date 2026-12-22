@@ -33,9 +33,7 @@ export function startNotificationLoop(intervalMs = 60_000): () => void {
     try {
       const result = await processNotificationJobs();
       if (!result.configured && !warnedMissingSmtp) {
-        console.error(
-          'Provider lead emails paused: set PROVIDER_EMAILS (and SMTP_USER/SMTP_PASS) to enable them. User account emails still work.',
-        );
+        console.error('Notification worker requires SMTP_USER and SMTP_PASS.');
         warnedMissingSmtp = true;
       }
       if (smtpConfig()) {

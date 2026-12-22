@@ -3,7 +3,7 @@ import type { EmailLog } from '@prisma/client';
 import { db } from '../db.js';
 import {
   deliverMail,
-  notificationConfig,
+  providerAddresses,
   smtpConfig,
 } from './email-config.js';
 
@@ -12,6 +12,7 @@ export const EMAIL_QUEUE_NAME = 'prowider-emails';
 export type EmailJobData =
   | { kind: 'user-welcome'; logId: string }
   | { kind: 'user-test'; logId: string }
+  | { kind: 'user-enquiry-received'; logId: string }
   | { kind: 'provider-notification'; notificationId: string };
 
 const JOB_OPTIONS = {
@@ -90,13 +91,17 @@ export async function enqueueEmailLog(logId: string): Promise<boolean> {
       }
     }
 
+    const kind =
+      log.template === 'welcome'
+        ? 'user-welcome'
+        : log.template === 'enquiry-received'
+          ? 'user-enquiry-received'
+          : 'user-test';
+    const jobName: EmailJobData['kind'] = kind;
     await withTimeout(
       queue.add(
-        log.template === 'welcome' ? 'user-welcome' : 'user-test',
-        {
-          kind: log.template === 'welcome' ? 'user-welcome' : 'user-test',
-          logId,
-        },
+        jobName,
+        { kind, logId } as EmailJobData,
         { jobId },
       ),
       6_000,
@@ -120,18 +125,23 @@ export async function queueUserEmail(input: {
   userId: string;
   to: string;
   name: string;
-  template: 'welcome' | 'test';
+  template: 'welcome' | 'test' | 'enquiry-received';
+  payload?: Record<string, unknown>;
 }): Promise<{ log: EmailLog; queued: boolean }> {
+  const serviceName = typeof input.payload?.service === 'string' ? input.payload.service : '';
   const subject =
     input.template === 'welcome'
       ? `Welcome to Prowider, ${input.name}!`
-      : 'Prowider test email';
+      : input.template === 'enquiry-received'
+        ? `New enquiry received${serviceName ? `: ${serviceName}` : ''}`
+        : 'Prowider test email';
   const log = await db.emailLog.create({
     data: {
       userId: input.userId,
       to: input.to,
       subject,
       template: input.template,
+      ...(input.payload ? { payload: input.payload as object } : {}),
     },
   });
   const queued = await enqueueEmailLog(log.id);
@@ -244,19 +254,43 @@ async function deliverUserEmail(logId: string): Promise<{ status: string }> {
   const base = appUrl();
   const accountUrl = `${base}/account`;
   const loginUrl = `${base}/login`;
-  const subject =
-    log.template === 'welcome'
-      ? `Welcome to Prowider, ${name}!`
-      : 'Prowider test email';
-  const text =
-    log.template === 'welcome'
-      ? `Hi ${name},\n\nYour Prowider account has been created for ${log.to}.\n\nSign in: ${loginUrl}\nYour account and email delivery history: ${accountUrl}\n\nIf you did not create this account, you can ignore this email.\n`
-      : `Hi ${name},\n\nThis is a test email from Prowider. BullMQ queued and delivered this message using your SMTP configuration.\n\nYour account: ${accountUrl}\n`;
-  const html = `<p>Hi ${escapeHtml(name)},</p>${
-    log.template === 'welcome'
-      ? `<p>Your Prowider account has been created for <strong>${escapeHtml(log.to)}</strong>.</p><p><a href="${escapeHtml(loginUrl)}">Sign in</a> &middot; <a href="${escapeHtml(accountUrl)}">View your account</a></p><p>If you did not create this account, you can ignore this email.</p>`
-      : `<p>This is a test email from Prowider. BullMQ queued and delivered this message using your SMTP configuration.</p><p><a href="${escapeHtml(accountUrl)}">Open your account page</a></p>`
-  }`;
+  const dashboardUrl = `${base}/dashboard`;
+  const payload = (log.payload ?? {}) as Record<string, unknown>;
+  const payloadText = (key: string) => (typeof payload[key] === 'string' ? payload[key] : '');
+  const providerNames = Array.isArray(payload.providers)
+    ? payload.providers.filter((value): value is string => typeof value === 'string')
+    : [];
+
+  let subject: string;
+  let text: string;
+  let html: string;
+
+  if (log.template === 'enquiry-received') {
+    const service = payloadText('service') || 'Service request';
+    const status = payloadText('status') || 'Registered';
+    const customer = payloadText('customer');
+    const city = payloadText('city');
+    const summary = [
+      customer ? `Customer: ${customer}` : '',
+      `Service: ${service}`,
+      city ? `City: ${city}` : '',
+      `Status: ${status}`,
+      providerNames.length ? `Assigned providers: ${providerNames.join(', ')}` : '',
+    ].filter(Boolean);
+    subject = log.subject || `New enquiry received: ${service}`;
+    text = `Hi ${name},\n\nYour enquiry has been received by Prowider.\n\n${summary.join('\n')}\n\nView the live dashboard: ${dashboardUrl}\nYour account: ${accountUrl}\n`;
+    html = `<p>Hi ${escapeHtml(name)},</p><p>Your enquiry has been received by Prowider.</p><ul>${summary
+      .map((line) => `<li>${escapeHtml(line)}</li>`)
+      .join('')}</ul><p><a href="${escapeHtml(dashboardUrl)}">View the live dashboard</a> &middot; <a href="${escapeHtml(accountUrl)}">Your account</a></p>`;
+  } else if (log.template === 'welcome') {
+    subject = `Welcome to Prowider, ${name}!`;
+    text = `Hi ${name},\n\nYour Prowider account has been created for ${log.to}.\n\nSign in: ${loginUrl}\nYour account and email delivery history: ${accountUrl}\n\nIf you did not create this account, you can ignore this email.\n`;
+    html = `<p>Hi ${escapeHtml(name)},</p><p>Your Prowider account has been created for <strong>${escapeHtml(log.to)}</strong>.</p><p><a href="${escapeHtml(loginUrl)}">Sign in</a> &middot; <a href="${escapeHtml(accountUrl)}">View your account</a></p><p>If you did not create this account, you can ignore this email.</p>`;
+  } else {
+    subject = 'Prowider test email';
+    text = `Hi ${name},\n\nThis is a test email from Prowider. BullMQ queued and delivered this message using your SMTP configuration.\n\nYour account: ${accountUrl}\n`;
+    html = `<p>Hi ${escapeHtml(name)},</p><p>This is a test email from Prowider. BullMQ queued and delivered this message using your SMTP configuration.</p><p><a href="${escapeHtml(accountUrl)}">Open your account page</a></p>`;
+  }
 
   try {
     await deliverMail(config, {
@@ -344,18 +378,38 @@ async function deliverProviderNotification(
     return { status: 'SKIPPED' };
   }
 
-  const config = notificationConfig();
+  const config = smtpConfig();
   if (!config) {
-    const message = 'SMTP/provider notification configuration is missing';
+    const message = 'SMTP configuration is missing';
     await recordProviderFailure(current.id, message, finalAttempt);
     throw new Error(message);
   }
 
   const { assignment } = current;
   const enquiry = assignment.enquiry;
-  const to = config.addresses[String(assignment.providerId)];
+  // Recipient priority: the registered user linked to this provider, then the
+  // optional PROVIDER_EMAILS environment fallback.
+  const linkedUser = await db.user.findFirst({
+    where: { providerId: assignment.providerId },
+    select: { email: true },
+  });
+  const fallbackAddress = providerAddresses()?.[String(assignment.providerId)];
+  const to = linkedUser?.email ?? fallbackAddress;
+  if (!to) {
+    // No recipient exists yet. This is not a transient delivery failure, so do not
+    // waste five BullMQ retries; record it as failed until the provider mapping exists.
+    await db.notification.update({
+      where: { id: current.id },
+      data: {
+        status: 'FAILED',
+        attempts: 5,
+        lastError: `No registered user or PROVIDER_EMAILS address is linked to Provider ${assignment.providerId}`,
+        queuedAt: null,
+      },
+    });
+    return { status: 'FAILED' };
+  }
   try {
-    if (!to) throw new Error('Provider email not configured');
     await deliverMail(config, {
       to,
       subject: `New ${enquiry.service.name} enquiry`,

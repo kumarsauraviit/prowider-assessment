@@ -30,6 +30,7 @@ export type PublicUser = {
   name: string;
   email: string;
   role: string;
+  providerId: number | null;
   createdAt: string;
 };
 
@@ -38,6 +39,7 @@ function toPublicUser(user: {
   name: string;
   email: string;
   role: string;
+  providerId: number | null;
   createdAt: Date;
 }): PublicUser {
   return {
@@ -45,6 +47,7 @@ function toPublicUser(user: {
     name: user.name,
     email: user.email,
     role: user.role,
+    providerId: user.providerId ?? null,
     createdAt: user.createdAt.toISOString(),
   };
 }
@@ -114,7 +117,7 @@ export async function registerUser(input: {
   try {
     const user = await db.user.create({
       data: { name, email, passwordHash },
-      select: { id: true, name: true, email: true, role: true, createdAt: true },
+      select: { id: true, name: true, email: true, role: true, providerId: true, createdAt: true },
     });
     return toPublicUser(user);
   } catch (error) {
@@ -179,7 +182,7 @@ export async function getSessionUser(req: IncomingMessage): Promise<PublicUser |
   const session = await db.session.findUnique({
     where: { tokenHash },
     include: {
-      user: { select: { id: true, name: true, email: true, role: true, createdAt: true } },
+      user: { select: { id: true, name: true, email: true, role: true, providerId: true, createdAt: true } },
     },
   });
   if (!session) return null;

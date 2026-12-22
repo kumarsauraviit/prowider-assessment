@@ -10,8 +10,11 @@ type AuthUser = {
   name: string;
   email: string;
   role: string;
+  providerId: number | null;
   createdAt: string;
 };
+
+type ProviderOption = { id: number; name: string };
 
 type EmailItem = {
   id: string;
@@ -42,6 +45,11 @@ export default function AccountPage() {
   const router = useRouter();
   const [user, setUser] = useState<AuthUser | null>(null);
   const [emails, setEmails] = useState<EmailItem[]>([]);
+  const [providers, setProviders] = useState<ProviderOption[]>([]);
+  const [selectedProvider, setSelectedProvider] = useState('');
+  const [savingProvider, setSavingProvider] = useState(false);
+  const [providerMessage, setProviderMessage] = useState('');
+  const [providerError, setProviderError] = useState('');
   const [checking, setChecking] = useState(true);
   const [error, setError] = useState('');
   const [sending, setSending] = useState(false);
@@ -68,6 +76,7 @@ export default function AccountPage() {
       .then((data) => {
         if (!active) return;
         setUser(data.user);
+        setSelectedProvider(data.user.providerId ? String(data.user.providerId) : '');
         return loadEmails();
       })
       .catch((err) => {
@@ -85,6 +94,46 @@ export default function AccountPage() {
       active = false;
     };
   }, [loadEmails, router]);
+
+  useEffect(() => {
+    if (!user) return;
+    let active = true;
+    api<{ items: ProviderOption[] }>('/api/providers?limit=100&sort=name')
+      .then((data) => {
+        if (active) setProviders(data.items.map((provider) => ({ id: provider.id, name: provider.name })));
+      })
+      .catch(() => {
+        if (active) setProviders([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [user]);
+
+  async function saveProviderAssociation() {
+    setSavingProvider(true);
+    setProviderMessage('');
+    setProviderError('');
+    try {
+      const data = await api<{ user: AuthUser; message: string }>('/api/account/provider', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          providerId: selectedProvider ? Number(selectedProvider) : null,
+        }),
+      });
+      setUser(data.user);
+      setSelectedProvider(data.user.providerId ? String(data.user.providerId) : '');
+      setProviderMessage(data.message);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        router.replace('/login');
+        return;
+      }
+      setProviderError(err instanceof Error ? err.message : 'Unable to update provider association.');
+    } finally {
+      setSavingProvider(false);
+    }
+  }
 
   async function handleLogout() {
     try {
@@ -205,6 +254,15 @@ export default function AccountPage() {
               <strong>{user.role}</strong>
             </div>
             <div>
+              <span>Provider association</span>
+              <strong>
+                {user.providerId
+                  ? providers.find((provider) => provider.id === user.providerId)?.name ??
+                    `Provider ${user.providerId}`
+                  : 'Not linked'}
+              </strong>
+            </div>
+            <div>
               <span>Member since</span>
               <strong>{formatDate(user.createdAt)}</strong>
             </div>
@@ -234,6 +292,54 @@ export default function AccountPage() {
           ) : null}
         </section>
       </div>
+
+      <section className="card">
+        <h2>Provider lead email</h2>
+        <p>
+          Link your account to a provider to receive that provider&apos;s new lead notifications at your
+          registered email address (<strong>{user.email}</strong>). Enquiry confirmation emails are always
+          sent to your registered email.
+        </p>
+        <div className="form-grid">
+          <label>
+            Provider association
+            <select
+              value={selectedProvider}
+              onChange={(event) => setSelectedProvider(event.target.value)}
+            >
+              <option value="">Not linked</option>
+              {providers.map((provider) => (
+                <option key={provider.id} value={provider.id}>
+                  {provider.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <div className="form-actions full">
+            <button
+              type="button"
+              className="primary"
+              onClick={saveProviderAssociation}
+              disabled={savingProvider}
+            >
+              {savingProvider ? 'Saving…' : 'Save association'}
+            </button>
+            <span className="hint">
+              One account can be linked to one provider. Provider lead emails use the registered email.
+            </span>
+          </div>
+        </div>
+        {providerMessage ? (
+          <p className="status-message success" role="status">
+            {providerMessage}
+          </p>
+        ) : null}
+        {providerError ? (
+          <p className="status-message error" role="alert">
+            {providerError}
+          </p>
+        ) : null}
+      </section>
 
       <section className="card">
         <h2>Email delivery history</h2>

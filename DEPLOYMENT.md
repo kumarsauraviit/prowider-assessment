@@ -128,7 +128,7 @@ If the push is rejected because the OAuth token lacks the `workflow` scope, eith
    | `APP_URL` | Vercel URL, e.g. `https://prowider-frontend.vercel.app` |
    | `SESSION_TTL_DAYS` | `7` (optional) |
    | `AUTH_SECRET` | New random secret (e.g. 64 hex chars) used to sign Socket.IO realtime tokens |
-   | `PROVIDER_EMAILS` | Optional JSON mapping e.g. `{"1":"provider1@example.com"}`; leave unset to pause provider lead emails while account emails still work |
+   | `PROVIDER_EMAILS` | Optional static fallback JSON mapping e.g. `{"1":"provider1@example.com"}`. Registered users linked to providers on `/account` take priority; leave unset to use registered provider users only |
 
    Generate secrets in PowerShell:
 
@@ -187,9 +187,15 @@ If the push is rejected because the OAuth token lacks the `workflow` scope, eith
 
 **Important free-plan limitation:** Railway Free/Trial/Hobby blocks outbound SMTP (ports 25, 465, 587
 and 2525), so the BullMQ worker cannot reach Gmail SMTP directly. That is why email delivery uses the
-Vercel relay below. Without `PROVIDER_EMAILS`, provider lead emails are paused (logged once) while user
-welcome/test emails still work. Do not leave `SMTP_PASS` in a committed file; keep it in Railway and
-Vercel environment variables only.
+Vercel relay below. Do not leave `SMTP_PASS` in a committed file; keep it in Railway and Vercel
+environment variables only.
+
+**Email recipients:** welcome, test and enquiry-confirmation emails go to the account's own registered
+email address. Provider lead notifications go to the registered email of the user linked to that
+provider on `/account` → **Provider lead email**. `PROVIDER_EMAILS` is only an optional static fallback;
+leave it unset unless you want specific providers delivered to fixed addresses. Providers without a
+linked user (and no fallback) are recorded as failed with a clear message; after linking a user to that
+provider, use **Retry failed notifications** in `/test-tools` to requeue them.
 
 ### 4. Deploy the frontend on Vercel
 
@@ -405,8 +411,8 @@ Set:
   BullMQ email worker for welcome/test account emails and provider notifications (Gmail: use a
   16-character App Password)
 - `APP_URL=https://<DOMAIN>` — links in account emails
-- `PROVIDER_EMAILS` — optional JSON mapping such as `{"1":"provider1@example.com"}` for provider lead
-  emails; leave blank to pause only provider lead emails
+- `PROVIDER_EMAILS` — optional static fallback JSON mapping such as `{"1":"provider1@example.com"}`.
+  Leave blank to send provider lead emails only to registered users linked to providers on `/account`
 
 Redis is included in `docker-compose.prod.yml` as a private `redis` service (`REDIS_URL=redis://redis:6379`)
 and does not need to be configured in `deploy/env.production`.
@@ -520,14 +526,16 @@ Option A (Railway) instead; the application configuration is identical.
   `BullMQ email worker started` and Redis errors. If `redis.railway.internal` times out, create a TCP
   proxy (`railway tcp-proxy create --port 6379 --service Redis`) and update the backend `REDIS_URL` to
   `redis://default:<REDISPASSWORD>@<proxy-domain>:<proxy-port>`. Also confirm `RUN_WORKERS=true`.
-- **`Provider lead emails paused` log / no email on a new query:** `PROVIDER_EMAILS` is empty or SMTP is
-  missing; user welcome and test emails still use `SMTP_USER`/`SMTP_PASS`. Set `PROVIDER_EMAILS` JSON to
-  map provider IDs to recipient addresses. To send every provider notification for a demo to one inbox,
-  map all eight IDs to that address:
-  `{"1":"owner@example.com","2":"owner@example.com",...,"8":"owner@example.com"}`. A new enquiry kicks
-  the BullMQ queue immediately after commit; the 60-second poller is only a safety net. If a recipient is
-  missing, that notification retries five times (`QUEUED` while retries remain, then `FAILED`) and can be
-  retried from `/test-tools` after fixing the mapping.
+- **No email on a new query / mail going to the wrong address:** every query queues an
+  `enquiry-received` confirmation to the **registered email of the user who submitted it** (visible in
+  `/account` → Email delivery history). Provider lead emails go to the registered email of the user
+  linked to that provider on `/account` → **Provider lead email**; accounts not linked to a provider do
+  not receive provider lead mail. `PROVIDER_EMAILS` is only an optional static fallback and should be
+  left empty in normal use. If a provider has no linked user/fallback, its notification is marked
+  `FAILED` with `No registered user or PROVIDER_EMAILS address is linked to Provider N`; link an account
+  to that provider, then click **Retry failed notifications** in `/test-tools` (or call
+  `POST /api/test-tools/notifications/retry`) to deliver it. A new enquiry kicks the BullMQ queue
+  immediately after commit; the 60-second poller is only a safety net.
 - **Want to test retry after a delivery failure?** Failures stay `QUEUED` during BullMQ's automatic
   retries (5 attempts, exponential backoff) and become `FAILED` only after the last attempt. Click
   **Retry failed notifications** in `/test-tools` or call

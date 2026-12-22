@@ -1,15 +1,14 @@
 import { db } from '../db.js';
 import {
   createMailTransport,
-  notificationConfig,
-  type NotificationConfig,
+  providerAddresses,
+  smtpConfig,
+  type SmtpConfig,
 } from './email-config.js';
 import {
   enqueueProviderNotification,
   isEmailQueueConfigured,
 } from './email-queue.js';
-
-export { notificationConfig };
 
 export type NotificationJobResult = {
   configured: boolean;
@@ -71,7 +70,7 @@ async function enqueuePendingNotifications(): Promise<NotificationJobResult> {
 // Fallback used when REDIS_URL is not configured (for example local development
 // or isolated tests). Production deployments use BullMQ through the queue path.
 async function processNotificationJobsDirect(
-  config: NotificationConfig,
+  config: SmtpConfig,
 ): Promise<NotificationJobResult> {
   const mail = createMailTransport(config);
   const jobs = await db.notification.findMany({
@@ -112,7 +111,11 @@ async function processNotificationJobsDirect(
             const { assignment } = current;
             const e = assignment.enquiry;
             try {
-              const to = config.addresses[String(assignment.providerId)];
+              const linkedUser = await tx.user.findFirst({
+                where: { providerId: assignment.providerId },
+                select: { email: true },
+              });
+              const to = linkedUser?.email ?? providerAddresses()?.[String(assignment.providerId)];
               if (!to) throw new Error('Provider email not configured');
               await mail.sendMail({
                 from: config.from,
@@ -160,7 +163,7 @@ async function processNotificationJobsDirect(
 // so a retry cannot create duplicate lead assignments. When REDIS_URL is configured the
 // emails are queued as BullMQ jobs and delivered by the BullMQ email worker.
 export async function processNotificationJobs(): Promise<NotificationJobResult> {
-  const config = notificationConfig();
+  const config = smtpConfig();
   if (!config) {
     return { configured: false, processed: 0, sent: 0, failed: 0, skipped: 0, queued: 0 };
   }

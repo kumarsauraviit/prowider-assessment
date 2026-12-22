@@ -310,6 +310,69 @@ async function handler(
     return;
   }
 
+  if (req.method === "PATCH" && url.pathname === "/api/account/provider") {
+    try {
+      const user = await getSessionUser(req);
+      if (!user) {
+        reply(401, { error: "Not authenticated." });
+        return;
+      }
+      const body = await readJsonBody(req, 1024);
+      if (!body.ok) {
+        reply(body.status, { error: body.error });
+        return;
+      }
+      const raw = body.value.providerId;
+      let providerId: number | null;
+      if (raw === null || raw === "" || raw === undefined) {
+        providerId = null;
+      } else {
+        providerId = Number(raw);
+        if (!Number.isSafeInteger(providerId) || providerId < 1 || providerId > 2147483647) {
+          reply(400, { error: "providerId must be a provider number or null." });
+          return;
+        }
+      }
+      if (providerId !== null) {
+        const provider = await db.provider.findUnique({
+          where: { id: providerId },
+          select: { id: true },
+        });
+        if (!provider) {
+          reply(404, { error: "Provider not found." });
+          return;
+        }
+      }
+      const updated = await db.user.update({
+        where: { id: user.id },
+        data: { providerId },
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          role: true,
+          providerId: true,
+          createdAt: true,
+        },
+      });
+      reply(200, {
+        user: { ...updated, createdAt: updated.createdAt.toISOString() },
+        message:
+          providerId === null
+            ? "Provider association removed."
+            : `Linked to Provider ${providerId}. Provider lead emails will be sent to ${updated.email}.`,
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+        reply(409, { error: "This provider is already linked to another account." });
+        return;
+      }
+      console.error("Provider association update failed", error instanceof Error ? error.name : "unknown");
+      reply(503, { error: "Unable to update provider association." });
+    }
+    return;
+  }
+
   if (req.method === "POST" && url.pathname === "/api/account/test-email") {
     try {
       const user = await getSessionUser(req);
@@ -743,6 +806,7 @@ async function handler(
           city: city.trim(),
           description: description.trim(),
           serviceId,
+          userId: currentUser?.id ?? null,
           status: "Pending",
         },
       });
@@ -760,6 +824,41 @@ async function handler(
           error instanceof Error ? error.name : "unknown",
         );
       });
+    }
+    // Send the enquiry confirmation to the registered email of the signed-in user.
+    if (currentUser) {
+      const submitter = currentUser;
+      void (async () => {
+        try {
+          const assignments =
+            result.status === "Registered"
+              ? await db.assignment.findMany({
+                  where: { enquiryId: result.id },
+                  include: { provider: { select: { name: true } } },
+                })
+              : [];
+          await queueUserEmail({
+            userId: submitter.id,
+            to: submitter.email,
+            name: submitter.name,
+            template: "enquiry-received",
+            payload: {
+              enquiryId: result.id,
+              customer: customer.trim(),
+              city: city.trim(),
+              service: service.name,
+              status: result.status,
+              reason: result.reason ?? null,
+              providers: assignments.map((a) => a.provider.name),
+            },
+          });
+        } catch (error) {
+          console.error(
+            "Enquiry confirmation email failed",
+            error instanceof Error ? error.name : "unknown",
+          );
+        }
+      })();
     }
     reply(201, {
       id: result.id,
