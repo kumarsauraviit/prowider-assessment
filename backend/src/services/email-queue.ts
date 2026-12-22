@@ -290,7 +290,29 @@ async function deliverUserEmail(logId: string): Promise<{ status: string }> {
   }
 }
 
-async function deliverProviderNotification(notificationId: string): Promise<{ status: string }> {
+async function recordProviderFailure(
+  notificationId: string,
+  message: string,
+  finalAttempt: boolean,
+): Promise<void> {
+  await db.notification.update({
+    where: { id: notificationId },
+    data: {
+      // Keep the row claimed as QUEUED while BullMQ still has retry attempts left.
+      // Otherwise the 60-second poller could enqueue a second job for the same
+      // notification and the provider could receive duplicate emails.
+      status: finalAttempt ? 'FAILED' : 'QUEUED',
+      attempts: { increment: 1 },
+      lastError: message.slice(0, 500),
+      ...(finalAttempt ? { queuedAt: null } : {}),
+    },
+  });
+}
+
+async function deliverProviderNotification(
+  notificationId: string,
+  finalAttempt: boolean,
+): Promise<{ status: string }> {
   const current = await db.notification.findUnique({
     where: { id: notificationId },
     include: {
@@ -302,11 +324,7 @@ async function deliverProviderNotification(notificationId: string): Promise<{ st
     },
   });
   if (!current) return { status: 'SKIPPED' };
-  if (
-    current.status === 'SENT' ||
-    current.attempts >= 5 ||
-    current.assignment.enquiry.status !== 'Registered'
-  ) {
+  if (current.status === 'SENT' || current.assignment.enquiry.status !== 'Registered') {
     if (current.status === 'QUEUED') {
       await db.notification.update({
         where: { id: current.id },
@@ -315,19 +333,22 @@ async function deliverProviderNotification(notificationId: string): Promise<{ st
     }
     return { status: 'SKIPPED' };
   }
+  if (current.attempts >= 5) {
+    // A duplicate/leftover job after the five-attempt limit must not reset the row.
+    if (current.status !== 'FAILED') {
+      await db.notification.update({
+        where: { id: current.id },
+        data: { status: 'FAILED', queuedAt: null },
+      });
+    }
+    return { status: 'SKIPPED' };
+  }
 
   const config = notificationConfig();
   if (!config) {
-    await db.notification.update({
-      where: { id: current.id },
-      data: {
-        status: 'FAILED',
-        attempts: { increment: 1 },
-        lastError: 'SMTP/provider notification configuration is missing',
-        queuedAt: null,
-      },
-    });
-    throw new Error('SMTP/provider notification configuration is missing');
+    const message = 'SMTP/provider notification configuration is missing';
+    await recordProviderFailure(current.id, message, finalAttempt);
+    throw new Error(message);
   }
 
   const { assignment } = current;
@@ -352,22 +373,20 @@ async function deliverProviderNotification(notificationId: string): Promise<{ st
     });
     return { status: 'SENT' };
   } catch (error) {
-    await db.notification.update({
-      where: { id: current.id },
-      data: {
-        status: 'FAILED',
-        attempts: { increment: 1 },
-        lastError: error instanceof Error ? error.message.slice(0, 500) : 'Delivery failed',
-        queuedAt: null,
-      },
-    });
+    await recordProviderFailure(
+      current.id,
+      error instanceof Error ? error.message : 'Delivery failed',
+      finalAttempt,
+    );
     throw error;
   }
 }
 
 export async function processEmailJob(job: Job<EmailJobData>): Promise<{ status: string }> {
   if (job.data.kind === 'provider-notification') {
-    return deliverProviderNotification(job.data.notificationId);
+    const maxAttempts = typeof job.opts.attempts === 'number' ? job.opts.attempts : JOB_OPTIONS.attempts;
+    const finalAttempt = job.attemptsMade + 1 >= maxAttempts;
+    return deliverProviderNotification(job.data.notificationId, finalAttempt);
   }
   return deliverUserEmail(job.data.logId);
 }

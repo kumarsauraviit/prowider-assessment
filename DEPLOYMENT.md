@@ -520,8 +520,19 @@ Option A (Railway) instead; the application configuration is identical.
   `BullMQ email worker started` and Redis errors. If `redis.railway.internal` times out, create a TCP
   proxy (`railway tcp-proxy create --port 6379 --service Redis`) and update the backend `REDIS_URL` to
   `redis://default:<REDISPASSWORD>@<proxy-domain>:<proxy-port>`. Also confirm `RUN_WORKERS=true`.
-- **`Provider lead emails paused` log:** `PROVIDER_EMAILS` is empty or SMTP is missing; user welcome and
-  test emails still use `SMTP_USER`/`SMTP_PASS`. Set `PROVIDER_EMAILS` JSON to enable provider lead mail.
+- **`Provider lead emails paused` log / no email on a new query:** `PROVIDER_EMAILS` is empty or SMTP is
+  missing; user welcome and test emails still use `SMTP_USER`/`SMTP_PASS`. Set `PROVIDER_EMAILS` JSON to
+  map provider IDs to recipient addresses. To send every provider notification for a demo to one inbox,
+  map all eight IDs to that address:
+  `{"1":"owner@example.com","2":"owner@example.com",...,"8":"owner@example.com"}`. A new enquiry kicks
+  the BullMQ queue immediately after commit; the 60-second poller is only a safety net. If a recipient is
+  missing, that notification retries five times (`QUEUED` while retries remain, then `FAILED`) and can be
+  retried from `/test-tools` after fixing the mapping.
+- **Want to test retry after a delivery failure?** Failures stay `QUEUED` during BullMQ's automatic
+  retries (5 attempts, exponential backoff) and become `FAILED` only after the last attempt. Click
+  **Retry failed notifications** in `/test-tools` or call
+  `POST /api/test-tools/notifications/retry`; this resets failed rows to `PENDING` and requeues them
+  without creating duplicate assignments. Failed account emails can be retried from `/account`.
 - **`/api/email-relay` returns 401/503:** the request's `x-email-relay-key` does not match Vercel's
   `EMAIL_RELAY_KEY`, or SMTP variables are missing on the Vercel project. The relay sends from
   `NOTIFICATION_FROM`/`SMTP_USER` only and rejects arbitrary senders/payloads.

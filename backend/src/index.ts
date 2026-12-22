@@ -751,6 +751,16 @@ async function handler(
         await publish(tx, { type: "pending", enquiryId: result.id });
       return result;
     });
+    // Kick the notification queue right after commit so provider lead emails do not
+    // wait for the next 60-second poll. The polling loop remains the safety net.
+    if (result.status === "Registered") {
+      void processNotificationJobs().catch((error) => {
+        console.error(
+          "Notification dispatch failed",
+          error instanceof Error ? error.name : "unknown",
+        );
+      });
+    }
     reply(201, {
       id: result.id,
       status: result.status,

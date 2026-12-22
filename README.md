@@ -501,17 +501,26 @@ The notification loop (`src/workers/loops.ts`, started by `src/workers/notificat
 when `RUN_WORKERS=true`) polls pending/failed notifications every 60 seconds:
 
 1. When `REDIS_URL` is configured, each eligible row is claimed atomically (`status = QUEUED`,
-   `queuedAt = now`) and added to the BullMQ queue `prowider-emails`. Rows left `QUEUED` for more than
-   ten minutes (for example after a worker crash) are reset to `PENDING` and reclaimed.
+   `queuedAt = now`) and added to the BullMQ queue `prowider-emails`. **A successful enquiry also kicks
+   `processNotificationJobs()` immediately after its transaction commits**, so provider emails are queued
+   right away instead of waiting for the next poll. Rows left `QUEUED` for more than ten minutes (for
+   example after a worker crash) are reset to `PENDING` and reclaimed.
 2. The BullMQ worker (`EmailQueue`/`Worker` in `src/services/email-queue.ts`, concurrency 2) sends the
-   email and updates the row: `SENT` with `attempts + 1` on success, or `FAILED` with `lastError` and
-   `attempts + 1` before throwing so BullMQ retries (5 attempts, exponential backoff from 10 seconds).
-   Missing provider addresses (`PROVIDER_EMAILS`) and SMTP errors are recorded; once attempts reach 5 the
-   notification stays failed until requeued.
-3. Failed notifications can be requeued from `/test-tools` or via
-   `POST /api/test-tools/notifications/retry`; retrying resets only delivery fields and never creates
-   assignments, modifies quotas or duplicates leads.
-4. Without `REDIS_URL` (local development or isolated tests) the same loop uses the original direct
+   email and updates the row: `SENT` with `attempts + 1` on success. On a failed attempt it records
+   `lastError` and `attempts + 1` and throws so BullMQ retries (5 attempts, exponential backoff from 10
+   seconds). While BullMQ still has retry attempts left the row stays `QUEUED` (not `FAILED`), so the
+   60-second poller cannot claim it again and send a duplicate email; only the final failed attempt marks
+   it `FAILED` (and clears `queuedAt`). Missing provider addresses (`PROVIDER_EMAILS`) and SMTP errors are
+   recorded the same way.
+3. `PROVIDER_EMAILS` is a JSON map of provider ID to recipient email, e.g.
+   `{"1":"owner@example.com",...,"8":"owner@example.com"}`. The live demo maps all eight providers to the
+   owner's inbox so every new enquiry produces three provider notification emails; replace these with the
+   real provider addresses when available.
+4. Failed notifications (after all retries) can be requeued from `/test-tools` or via
+   `POST /api/test-tools/notifications/retry`; retrying resets only delivery fields (`FAILED` → `PENDING`,
+   `attempts = 0`, `lastError = null`) and never creates assignments, modifies quotas or duplicates leads.
+   A leftover/duplicate queue job that sees `attempts >= 5` is skipped without resetting the row.
+5. Without `REDIS_URL` (local development or isolated tests) the same loop uses the original direct
    SMTP path as a fallback.
 
 **Account emails.** Registration and `/account` create an `EmailLog` row first, then enqueue a BullMQ job
