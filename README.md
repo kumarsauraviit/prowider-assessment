@@ -1,0 +1,529 @@
+﻿# Prowider – Lead Generation & Automatic Distribution System
+
+A full-stack implementation of the Prowider internship assignment. Customers submit service enquiries,
+the backend automatically distributes each lead to exactly three eligible providers using persisted
+allocation rules and monthly quotas, and provider dashboards update in real time. Subscriptions use
+Razorpay TEST Checkout verification or protected payment simulations, and a protected test panel exercises
+lead generation, payments, retries and quotas.
+
+## Tech stack
+
+| Layer | Technology |
+| --- | --- |
+| Frontend | Next.js 16 (App Router), React 19, TypeScript, custom responsive CSS, Socket.IO client |
+| Backend | Node.js 24, TypeScript, built-in HTTP server, `tsx` runtime |
+| Database | PostgreSQL 17 with Prisma ORM and SQL migrations |
+| Real-time | Socket.IO over WebSocket, backed by PostgreSQL `LISTEN` / `NOTIFY` |
+| Payments | Razorpay TEST Standard Checkout (server-side order + signature verification) |
+| Notifications | Nodemailer SMTP worker with persisted retryable jobs |
+| Deployment | Dockerfiles for backend/frontend and a root `docker-compose.yml` |
+
+## Features
+
+- **Customer enquiry form (`/request-service`)** – customer name, mobile number, city, service type and
+  description with client + server validation.
+- **Duplicate enquiry rule** – the same mobile number cannot submit the same service twice; the database
+  primary key `(mobile, serviceId)` enforces this even under simultaneous requests, and concurrent
+  duplicates return HTTP 409. The same mobile can request a different service.
+- **Automatic lead distribution** – every lead is allocated to exactly three eligible providers according
+  to persisted rules, with fair rotation, active-provider checks and a monthly quota of 10.
+- **Provider dashboard (`/dashboard`)** – all eight providers with services, monthly quota, total leads
+  received, used/remaining quota, and a lead list showing customer, mobile, city, service, description and
+  date received. Each provider section supports lead search, service filtering and pagination.
+- **Real-time updates** – Socket.IO pushes committed allocation, pending and provider-update events to the
+  dashboard without a browser refresh, including quota counters and lead rows.
+- **Subscription and payment confirmation** – pending payment creation, Razorpay TEST Checkout order,
+  HMAC signature validation, captured-payment verification, idempotent activation, quota reset to 10,
+  failed-payment handling and payment event history.
+- **Protected test tools (`/test-tools`)** – simulate successful/failed payments, duplicate callbacks and
+  invalid signatures; generate 1/10/20 simultaneous leads; view quotas, pending allocations, payment
+  history and notifications; retry failed allocations and notifications; reset a provider's monthly quota.
+- **Concurrency reliability** – serializable transactions, row locks, unique constraints, atomic quota
+  increments and retry of serialization failures; tested with 20 simultaneous submissions.
+- **Error recovery** – notification failures are persisted with attempts and error messages; retrying
+  requeues failed jobs without touching assignments or quotas. Pending allocations can be retried by a
+  worker or from the test panel.
+- **Real-time dashboard updates and rule persistence** across restarts are backed by PostgreSQL.
+
+## Repository structure
+
+```text
+.
+├─ backend/
+│  ├─ prisma/
+│  │  ├─ schema.prisma          # Database models
+│  │  ├─ seed.ts                # 3 services, 8 providers, allocation rules
+│  │  └─ migrations/            # SQL migrations (applied with prisma migrate deploy)
+│  ├─ src/
+│  │  ├─ index.ts               # HTTP API + Socket.IO server
+│  │  ├─ realtime.ts            # PostgreSQL LISTEN/NOTIFY -> Socket.IO rooms
+│  │  ├─ services/
+│  │  │  ├─ allocation.ts       # Serializable allocation transaction + rotation
+│  │  │  ├─ dashboard.ts        # Provider/enquiry/dashboard read queries
+│  │  │  ├─ subscriptions.ts    # POST /api/subscribe pending payment
+│  │  │  ├─ razorpay-orders.ts  # Server-side Razorpay order creation
+│  │  │  ├─ payment-verification.ts  # Checkout HMAC + Razorpay captured check
+│  │  │  ├─ payment-results.ts  # Idempotent transactional payment state transition
+│  │  │  ├─ payment-simulation.ts    # Protected signature simulation + payment history
+│  │  │  ├─ notifications.ts    # SMTP delivery, retry, listing
+│  │  │  └─ retry-pending.ts    # Retry pending allocations
+│  │  ├─ workers/
+│  │  │  ├─ allocation.ts       # Periodic pending-allocation retry
+│  │  │  └─ notifications.ts    # Periodic notification delivery
+│  │  └─ db.ts
+│  ├─ tests/                    # Isolated integration tests + runner
+│  ├─ Dockerfile
+│  ├─ compose.yaml              # Optional local PostgreSQL container
+│  └─ .env.example
+├─ frontend/
+│  ├─ app/
+│  │  ├─ dashboard/page.tsx     # /dashboard provider dashboard
+│  │  ├─ request-service/page.tsx
+│  │  ├─ test-tools/page.tsx    # Key-gated test panel
+│  │  ├─ api/[...path]/route.ts # Runtime proxy to the backend API
+│  │  ├─ config/route.ts        # Runtime Socket.IO URL for the browser
+│  │  ├─ page.tsx, layout.tsx, globals.css
+│  ├─ components/               # ProviderSection, TestToolsPanel, Nav
+│  ├─ lib/                      # API client, types, Razorpay checkout, realtime client
+│  ├─ Dockerfile
+│  ├─ .env.example
+│  └─ package.json
+├─ deploy/
+│  ├─ Caddyfile                 # HTTPS reverse proxy for frontend + Socket.IO
+│  └─ env.production.example    # Production environment template
+├─ docker-compose.yml           # Local full stack: Postgres + API + workers + Next.js
+├─ docker-compose.prod.yml      # Production stack with Caddy + automatic HTTPS
+├─ DEPLOYMENT.md                # VPS deployment, TLS, backups, smoke tests
+├─ .github/workflows/ci.yml     # Backend integration tests + frontend build
+└─ README.md
+```
+
+## Local setup
+
+### Prerequisites
+
+- Node.js 24+ and npm
+- PostgreSQL 17 (local installation, a hosted database, or Docker)
+
+### 1. Database
+
+Start PostgreSQL, for example with the included local container:
+
+```powershell
+docker compose -f backend/compose.yaml up -d
+```
+
+This creates database `prowider` with user `postgres` / password `password` on port `5432`. Then use:
+
+```env
+DATABASE_URL="postgresql://postgres:password@localhost:5432/prowider?schema=public"
+```
+
+(If you already have PostgreSQL running on another port, point `DATABASE_URL` at it instead.)
+
+### 2. Backend
+
+From the repository root:
+
+```powershell
+npm.cmd --prefix backend install
+Copy-Item backend/.env.example backend/.env   # then edit the values
+npm.cmd run db:generate
+npm.cmd run db:deploy
+npm.cmd run db:seed
+npm.cmd --prefix backend run typecheck
+```
+
+`db:deploy` applies all migrations and `db:seed` idempotently creates the initial data:
+Services 1–3, Providers 1–8 (Providers 1–4 offer Services 1 & 3; Providers 5–8 offer Services 2 & 3),
+a monthly quota of 10 per provider, and the three persisted allocation rules.
+
+Start the API and workers in separate terminals (from the repository root):
+
+```powershell
+npm.cmd --prefix backend run dev                 # API + Socket.IO on http://127.0.0.1:5000
+npm.cmd --prefix backend run worker:allocation   # retries Pending enquiries every minute
+npm.cmd --prefix backend run worker:notifications # sends/retries notification jobs every minute
+```
+
+### 3. Next.js frontend
+
+```powershell
+npm.cmd --prefix frontend install
+npm.cmd --prefix frontend run dev
+```
+
+Open:
+
+- Dashboard: <http://localhost:3000/dashboard>
+- Customer enquiry form: <http://localhost:3000/request-service>
+- Protected test tools: <http://localhost:3000/test-tools>
+- Landing page: <http://localhost:3000>
+
+The Next.js server proxies `/api/*` to `BACKEND_URL` (default `http://127.0.0.1:5000`) and exposes
+`/config` with `SOCKET_URL` (default `http://127.0.0.1:5000`) for the browser's Socket.IO connection.
+
+### Environment variables
+
+**`backend/.env`**
+
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `DATABASE_URL` | Yes | PostgreSQL connection string |
+| `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` | For live Checkout | Razorpay TEST mode keys. Only the key ID is sent to the browser |
+| `TEST_TOOLS_KEY` | Yes for test tools | Shared key required in the `x-test-tools-key` header on every `/api/test-tools/*` request; also unlocks `/test-tools` in the UI |
+| `TEST_PAYMENT_SECRET` | Yes for payment simulation | Shared HMAC secret used by simulated payment callbacks |
+| `SMTP_USER`, `SMTP_PASS`, `PROVIDER_EMAILS` | Optional | SMTP delivery for provider notifications. `PROVIDER_EMAILS` is a JSON object such as `{"1":"provider1@example.com"}` |
+| `SMTP_HOST`, `SMTP_PORT`, `NOTIFICATION_FROM` | Optional | Defaults: `smtp.gmail.com`, `587`, `SMTP_USER` |
+| `HOST`, `PORT` | Optional | API bind host/port. Defaults: `127.0.0.1`, `5000` |
+
+**`frontend/.env` (or process environment)**
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `BACKEND_URL` | `http://127.0.0.1:5000` | Backend URL used by the Next.js server-side API proxy |
+| `SOCKET_URL` | `http://127.0.0.1:5000` | Socket.IO URL returned to the browser |
+
+The workspace's local `backend/.env` uses `TEST_TOOLS_KEY=prowider-local-test-tools-key`; change all
+test keys before deployment. Docker Compose defaults to `change_me_test_tools_key` when
+`TEST_TOOLS_KEY` is not supplied in the shell.
+
+### Test tools key troubleshooting
+
+`/test-tools` validates the key by calling `GET /api/test-tools/notifications` with the
+`x-test-tools-key` header. The key must match the backend process's `TEST_TOOLS_KEY` exactly
+(case-sensitive, without the `TEST_TOOLS_KEY=` prefix).
+
+- **Local development:** enter `prowider-local-test-tools-key` (the value in `backend/.env`).
+- **Docker Compose without an override:** enter `change_me_test_tools_key`.
+- **`401` / “Invalid test tools key”:** the submitted value does not match the backend's
+  `TEST_TOOLS_KEY`, or the backend was restarted with a different environment. Click **Lock test tools**
+  or clear the `prowider-test-tools-key` `sessionStorage` entry, then retry.
+- **`503` / “Test tools are disabled”:** `TEST_TOOLS_KEY` is not set on the backend. Start the backend from
+  the `backend/` directory so it loads `backend/.env`, or pass the variable explicitly.
+- The test tools key is unrelated to the Razorpay key ID/secret.
+
+## Pages
+
+- **`/request-service`** – public enquiry form. All fields are required and validated on the client and
+  server. A successful response shows the enquiry ID, status (`Registered` or `Pending` with reason) and a
+  link to the live dashboard. Duplicate mobile + service shows an error.
+- **`/dashboard`** – summary stats and all provider sections. Each section shows name, services, active and
+  subscription badges, monthly lead quota, total leads received, used this month, remaining quota, a
+  quota bar, `Subscribe / Renew` checkout action, and the lead list with search, service filter and
+  pagination. The page connects to the Socket.IO admin room and refreshes provider summaries and lead
+  lists automatically when events arrive (with a `Live` / `Reconnecting` indicator and manual refresh).
+- **`/test-tools`** – restricted by the test tools key. The key is verified against the backend and kept
+  only in `sessionStorage` for the tab. The panel provides lead generation (1/10/20 simultaneous), payment
+  simulation, payment event history, quotas, pending allocations, pending-allocation retry, notification
+  retry with status/errors, and a quota reset helper.
+
+## API documentation
+
+All request and response bodies are JSON. Unless noted, errors return `{ "error": "message" }` with a 4xx
+or 503 status.
+
+### Public endpoints
+
+| Method & path | Description |
+| --- | --- |
+| `GET /health` | Health check: `{ "status": "ok" }` |
+| `POST /api/enquiries` | Submit an enquiry. Body: `{ "customer": string, "mobile": string, "city": string, "serviceId": 1\|2\|3, "description": string }`. Returns `201` with `{ id, status, reason, message }`. `status` is `Registered` when three providers were assigned or `Pending` with a recorded `reason`. Returns `400` for validation errors, `409` for a duplicate mobile + service, `503` on database failure. |
+| `POST /api/subscribe` | Creates a `PENDING` payment record for `{ "providerId": 4 }` or `{ "providerId": "provider_4" }` and returns `201` with `{ success, paymentId, status, amount, currency }`. Never activates the subscription. |
+| `POST /api/payment/create-order` | Creates a server-priced Razorpay TEST order (INR 100 = `10000` paise) and a `PENDING` Payment row. Returns `201` with `{ paymentId, orderId, amount, currency, keyId, status }`. The client cannot choose the amount. |
+| `POST /api/payment/verify` | Verifies a Razorpay Checkout success response. Body: `{ "providerId": "provider_4" \| 4, "razorpay_order_id", "razorpay_payment_id", "razorpay_signature" }`. On success returns `200` with `{ success, paymentId, razorpayPaymentId, status: "SUCCESS", subscriptionStatus, monthlyLimit, used, remaining, alreadyProcessed }`. Error codes: `400 INVALID_INPUT / INVALID_SIGNATURE / ORDER_MISMATCH / AMOUNT_MISMATCH`, `403 PROVIDER_MISMATCH`, `404 NOT_FOUND`, `409 PAYMENT_NOT_SUCCESSFUL / PAYMENT_NOT_CAPTURED / ALREADY_PAID / PAYMENT_CONFLICT`, `502 GATEWAY_ERROR`, `503 NOT_CONFIGURED / DATABASE_ERROR`. |
+| `GET /api/payment/status/:id` | Returns `{ status, subscriptionStatus, razorpayPaymentId, amount, currency }` for a payment record. |
+
+### Read endpoints
+
+| Method & path | Description |
+| --- | --- |
+| `GET /api/dashboard/stats` | `{ total, registered, pending, thisMonth }` |
+| `GET /api/providers` | List providers with `services`, `monthlyLimit`, `totalLeadsReceived`, `used`, `remaining`. Filters: `search`, `service` (numeric ID), `active` (`true`/`false`), `quota` (`available`/`exhausted`), `sort` (`name`/`leads`/`remaining`), `page`, `limit` (max 100). |
+| `GET /api/providers/:id` | One provider with current-month counters and services |
+| `GET /api/providers/:id/leads` | Paginated lead assignments for a provider. Filters: `search` (customer, mobile, city, description, ID), `service` (numeric ID), `page`, `limit`. Each item includes `receivedAt` and nested `enquiry` with customer, mobile, city, service, description and status. |
+| `GET /api/enquiries` | Paginated enquiries with assignments and notification state. Filters: `search`, `service`, `status` (`Registered`/`Pending`), `city`, `from`, `to` (`YYYY-MM-DD`), `sort` (`newest`/`oldest`), `page`, `limit`. |
+| `GET /api/enquiries/:id` | One enquiry with assignments, provider details, notification and pending reason |
+
+### Protected test-tools endpoints
+
+Every `/api/test-tools/*` request requires the header `x-test-tools-key: <TEST_TOOLS_KEY>`.
+Missing or invalid keys return `401`; if `TEST_TOOLS_KEY` is not configured, requests return `503`.
+
+| Method & path | Description |
+| --- | --- |
+| `GET /api/test-tools/payments` | Recent payment records with order/payment IDs and complete event history (latest 25) |
+| `POST /api/test-tools/payments/simulate` | Body: `{ "providerId": "provider_4" \| 4, "outcome": "success" \| "failed" \| "invalid-signature" }`. Creates a pending simulated payment, signs the callback with `HMAC-SHA256(orderId + "\|" + paymentId, TEST_PAYMENT_SECRET)`, validates it and applies the result through the same idempotent handler as real payments. `invalid-signature` sends a corrupted signature and returns `{ success: false, rejected: true, providerUnchanged: true, validation: { code: "INVALID_SIGNATURE" } }` without changing any record. |
+| `POST /api/test-tools/payments/duplicate` | Body: `{ "providerId": "provider_4" \| 4, "paymentId"?: "<payment record id>" }`. Replays the latest simulated callback for that provider with the same event ID. Returns `outcome: "DUPLICATE"` (or `ALREADY_PROCESSED`) and does not reset the quota or add another event. |
+| `GET /api/test-tools/notifications` | Notification status counts and latest 30 notification records with provider, lead and last error |
+| `POST /api/test-tools/notifications/retry` | Requeues all `FAILED` notifications (`status=PENDING`, `attempts=0`), runs the delivery pass immediately if SMTP is configured, and returns reset/processed/sent/failed/skipped counts plus a message. Assignments and quotas are untouched. |
+| `POST /api/test-tools/retry-pending` | Re-runs allocation for all `Pending` enquiries oldest first through the same transactional allocation function. Returns `{ processed, registered, pending, failed, skipped, failures }`. |
+| `POST /api/test-tools/providers/:id/reset-quota` | Sets the provider's current-month `used` to `0` and remaining quota to its monthly limit. Used for local testing; does not change assignments or `totalLeadsReceived`. |
+
+The assignment lists `POST /api/webhook/payment-success` for the simulated payment gateway callback. This
+project intentionally does **not** expose a public webhook endpoint (the project requirement was to run
+the payment flow without webhooks). The equivalent signature validation, duplicate processing, failed
+payment handling and event history are implemented by the protected test-tools simulation endpoints above,
+which call the same `applyPaymentResult` transaction used by Razorpay Checkout verification. If a literal
+webhook URL is required later, it can be added as a thin route that validates the shared-secret signature
+and calls the same handler.
+
+### Socket.IO
+
+The Socket.IO server shares the backend HTTP server and uses WebSocket transport.
+
+| Direction | Event | Meaning |
+| --- | --- | --- |
+| Client → server | `join-admin-dashboard` | Join the dashboard room (used by `/dashboard`); receives `enquiry-updated` and `provider-updated` |
+| Client → server | `join-provider-room(providerId)` | Join `provider_<id>`; receives `new-lead-assigned` and `provider-updated` |
+| Server → client | `enquiry-updated` | An enquiry was allocated (`Registered`) or left `Pending`; dashboard reloads data |
+| Server → client | `new-lead-assigned` | A new lead was assigned to a provider room |
+| Server → client | `provider-updated` | A provider subscription/quota changed; dashboard reloads data |
+
+Events originate from `pg_notify('prowider_dashboard', ...)` inside the transaction that performs the
+change, so notifications are delivered only after commit. The API and worker processes both relay events
+through Socket.IO.
+
+## Database design
+
+Models in `backend/prisma/schema.prisma`:
+
+- **`Service`** – `id`, unique `name`.
+- **`Provider`** – `id`, `name`, `active`, `subscriptionStatus`, `monthlyLimit` (10), counters
+  `totalLeadsReceived`, `remainingQuota`, `quotaMonth`, and relations to offered services, assignments,
+  quotas and payments.
+- **`ProviderService`** – composite primary key `(providerId, serviceId)` defines which services each
+  provider offers.
+- **`AllocationRule`** – one row per service persisted in the database: `mandatoryProviderId`,
+  optional `secondMandatoryProviderId`, `rotationPool` (comma-free digit string of provider IDs) and
+  `rotationIndex` cursor. Seeded rules:
+  - Service 1: mandatory Provider 1; rotation pool 2,3,4 (two selected)
+  - Service 2: mandatory Provider 5; rotation pool 6,7,8 (two selected)
+  - Service 3: mandatory Providers 1 and 4; rotation pool 2,3,5,6,7,8 (one selected)
+- **`Enquiry`** – `id` unique cuid, `customer`, `mobile`, `city`, `description`, `serviceId`, `status`
+  (`Pending` / `Registered`), `reason`, `createdAt`. Composite primary key `(mobile, serviceId)` enforces
+  the duplicate rule at database level; simultaneous duplicates fail with a unique violation.
+- **`Assignment`** – links an enquiry to a provider with `receivedAt`; unique
+  `(enquiryId, providerId)` prevents assigning the same lead to the same provider twice. A unique
+  `assignmentId` on `Notification` gives each assignment one notification job.
+- **`MonthlyQuota`** – composite primary key `(providerId, month)` with `used`, storing current usage
+  per UTC calendar month (`YYYY-MM`). Current usage is read from this table for dashboard counters.
+- **`Payment`** – provider payment record: `id`, `providerId`, `status` (`PENDING` / `SUCCESS` /
+  `FAILED`), `amount` (default `10000` paise), `currency` (`INR`), unique nullable `razorpayOrderId`,
+  unique nullable `razorpayPaymentId`, timestamps.
+- **`PaymentEvent`** – payment event history: `id` (event ID, e.g. Razorpay payment ID or simulated
+  event ID), `paymentId`, `status` (`SUCCESS` / `FAILED`), `createdAt`. The primary key on `id` is the
+  core duplicate-event guard.
+- **`Notification`** – delivery job for an assignment: `assignmentId` unique, `status`
+  (`PENDING` / `SENT` / `FAILED`), `attempts`, `lastError`.
+
+Migrations live in `backend/prisma/migrations/` and are applied with `prisma migrate deploy`; seeding is
+idempotent (`upsert`) so data remains intact across restarts.
+
+## Lead distribution and concurrency
+
+`backend/src/services/allocation.ts` performs allocation inside a PostgreSQL transaction with
+`SERIALIZABLE` isolation (retrying serialization/deadlock errors up to 8 times with a short backoff):
+
+1. Lock the `Enquiry` row with `SELECT ... FOR UPDATE` and return immediately if its status is not
+   `Pending` (idempotent retries).
+2. Lock the service's `AllocationRule` row and validate the persisted rule data.
+3. Lock all candidate `Provider` rows in ascending ID order to avoid deadlocks.
+4. Compute eligibility: provider is `active`, offers the enquiry's service, and current-month usage is
+   below `min(monthlyLimit, 10)`.
+5. Check mandatory providers first. If any mandatory provider is unavailable, or not enough rotation
+   providers are eligible, update the enquiry with a descriptive `reason` and leave it `Pending` with no
+   assignments or quota changes.
+6. Otherwise pick the required number of rotation providers starting at `rotationIndex`, assign the
+   three providers, increment `MonthlyQuota.used` atomically (upsert + check), increment
+   `totalLeadsReceived`, update `remainingQuota`, create `Assignment` rows with pending `Notification`
+   jobs, advance `rotationIndex` after the last selected provider, mark the enquiry `Registered`, and
+   publish an `allocated` event via `pg_notify` — all in the same transaction.
+7. Commit. Any failure rolls back the whole lead/allocation/quota/notification change.
+
+Enquiry submission (`POST /api/enquiries`) runs the insert and `allocate()` in one transaction. Because
+`(mobile, serviceId)` is the `Enquiry` primary key, concurrent duplicate submissions are stopped by
+the database; one succeeds and the others return `409`. Every unique constraint, lock and quota check is
+enforced in PostgreSQL, not only in the frontend.
+
+Retries (`retryPendingAllocations` and the allocation worker) call the same `allocate()` inside a
+transaction after locking the enquiry and re-checking `status === 'Pending'`, so overlapping workers or
+manual retries cannot create duplicate assignments or double-increment quotas.
+
+The isolated test suite submits simultaneous batches of 1, 10 and 20 enquiries and asserts that every
+registered enquiry has exactly three distinct assignments and no provider exceeds the monthly quota.
+
+## Payment verification, signature security and duplicate events
+
+The production-style flow uses Razorpay TEST Standard Checkout with server-side verification and no
+webhooks:
+
+1. The provider clicks **Subscribe / Renew**. The button is disabled and shows `Processing...` while the
+   flow runs.
+2. `POST /api/payment/create-order` creates a Razorpay order for the fixed server-side price of
+   `10000` paise (INR 100) and stores a `PENDING` `Payment` with the `razorpayOrderId`. Only `keyId` is
+   returned to the browser; `RAZORPAY_KEY_SECRET` never leaves the backend.
+3. The browser opens Razorpay Checkout using the returned order ID, amount, currency and key ID.
+4. On success the browser sends `razorpay_order_id`, `razorpay_payment_id` and `razorpay_signature` plus
+   the provider ID to `POST /api/payment/verify`.
+5. The backend validates the signature as
+   `HMAC_SHA256(razorpay_order_id + "|" + razorpay_payment_id, RAZORPAY_KEY_SECRET)` using a
+   timing-safe comparison, then fetches the payment from Razorpay and verifies that it belongs to the
+   same order, matches the stored amount and currency, and is captured (`status === "captured"` and
+   `captured === true`). Authorized or failed payments are rejected and never activate a subscription.
+6. Only after those checks does the backend call `applyPaymentResult()` inside a serializable
+   transaction. It locks the `Payment` row, inserts a `PaymentEvent` with the payment ID as primary key,
+   sets the Payment to `SUCCESS` with `razorpayPaymentId`, resets the provider's current-month quota to
+   `0`, activates the provider (`subscriptionStatus: "ACTIVE"`, `monthlyLimit: 10`,
+   `remainingQuota: 10`) and publishes `provider-updated` after commit.
+
+**Duplicate and concurrent callbacks.** The first callback inserts the `PaymentEvent` and applies the
+quota reset/activation. A repeated or concurrent callback for the same event ID hits the event primary
+key (or the locked payment lookup returns `ALREADY_PROCESSED`/`DUPLICATE`), so the quota is not reset a
+second time and no extra event row is created. A different payment ID for an already-paid order is
+rejected with `409 ALREADY_PAID`/`PAYMENT_CONFLICT`.
+
+**Failed payments.** Razorpay Checkout failures are reported in the UI and leave the provider
+unchanged. Simulated failed payments create/update a `FAILED` Payment and record one `PaymentEvent`, but
+never activate the provider or reset quota. Replaying a failed simulated callback returns `DUPLICATE`
+without adding another event.
+
+**Simulated callbacks (webhook-equivalent testing).** `/test-tools` calls the protected
+`/api/test-tools/payments/*` endpoints. `simulate` generates an order ID and payment ID, signs them with
+`HMAC-SHA256(orderId|paymentId, TEST_PAYMENT_SECRET)`, validates the signature and routes the result
+through `applyPaymentResult()`. `invalid-signature` corrupts the signature and verifies that it is
+rejected before any database change. `duplicate` replays the last simulated event for the provider.
+The test tools API is disabled without `TEST_TOOLS_KEY` and rejects ordinary visitors with `401`; the
+UI only unlocks after the key is validated against the API. Payment events and records are visible in
+the test panel's **Payment event history** table and via `GET /api/test-tools/payments`.
+
+## Notification failure recovery
+
+Each assignment receives a `Notification` row (`PENDING`) in the same transaction as the assignment.
+The notification worker (`src/workers/notifications.ts`) sends pending/failed jobs over SMTP, records
+`attempts` and `lastError` on failure, marks successful deliveries `SENT`, and retries failed jobs on
+later runs while attempts are below 5. Failed jobs can be requeued from `/test-tools` or via
+`POST /api/test-tools/notifications/retry`; retrying only updates notification delivery fields and never
+creates assignments, modifies quotas or duplicates leads. A stable `Message-ID` per notification is
+included. SMTP delivery and database commits cannot be fully atomic; a crash after SMTP acceptance can
+cause a duplicate email, which requires a delivery provider with idempotency support for guaranteed
+deduplication.
+
+## Testing
+
+Backend (from `backend/`):
+
+```powershell
+npm.cmd run typecheck
+node tests/run-realtime.mjs
+```
+
+The isolated test runner requires a local PostgreSQL reachable from `DATABASE_URL` (it refuses remote
+hosts), creates a uniquely named temporary database, applies all 8 migrations, seeds it, starts an API
+server on port 5501, runs the test files, and drops the temporary database. Tests cover:
+
+- `tests/payment-verification.ts` – HMAC signature helper with valid/tampered/malformed signatures
+- `tests/subscriptions.ts` – pending subscription creation, verification input validation, webhook route
+  absence (`404`)
+- `tests/realtime.ts` – Socket.IO provider/admin routing, pending allocation and retry, concurrent
+  submissions, reconnect data recovery
+- `tests/test-panel.ts` – simultaneous batches of 1, 10 and 20 leads: three distinct assignments for
+  registered leads, quota limits, no overwrites
+- `tests/test-tools.ts` – test-tools key protection, invalid signature rejection without state change,
+  successful/failed/duplicate payment simulation, payment event history, notification failure/retry
+  without duplicate assignments, provider lead search/service filter/pagination
+- `tests/payment-results.ts` – internal payment transitions, quota reset, duplicate/concurrent processing
+
+Frontend:
+
+```powershell
+npm.cmd --prefix frontend run typecheck
+npm.cmd --prefix frontend run build
+```
+
+Manual checks using `/test-tools` (unlock with `TEST_TOOLS_KEY`) cover generating 1/10/20 leads, watching
+the dashboard update live in another tab, running payment simulations and duplicate/invalid-signature
+tests, viewing quotas/pending allocations/notifications, and retrying failed jobs. Server-side order
+creation (`POST /api/payment/create-order`) and Checkout verification (`POST /api/payment/verify`) were
+also exercised against Razorpay TEST mode; automated tests do not depend on a real Razorpay payment.
+
+## Production single-host deployment
+
+For a public HTTPS deployment, use `docker-compose.prod.yml` with Caddy:
+
+```powershell
+Copy-Item deploy/env.production.example deploy/env.production
+# Edit deploy/env.production: DOMAIN, POSTGRES_PASSWORD, Razorpay TEST keys and test-tools secrets
+docker compose --env-file deploy/env.production -f docker-compose.prod.yml up -d --build
+```
+
+Caddy obtains a certificate for `DOMAIN` (a real domain or an `<ip>.sslip.io` hostname), serves the
+Next.js frontend, and proxies `/socket.io/*` to the backend. Only ports 80/443 are public; PostgreSQL,
+the API and the workers stay on the private Compose network. The full server setup, firewall, backup,
+update and smoke-test steps are in [`DEPLOYMENT.md`](DEPLOYMENT.md).
+
+## Docker Compose deployment (local)
+
+From the repository root:
+
+```powershell
+$env:RAZORPAY_KEY_ID="rzp_test_..."
+$env:RAZORPAY_KEY_SECRET="..."
+$env:TEST_TOOLS_KEY="choose_a_strong_key"
+$env:TEST_PAYMENT_SECRET="choose_another_strong_secret"
+docker compose up --build -d
+```
+
+Services:
+
+- `postgres` – PostgreSQL 17 with a persistent `prowider_pgdata` volume
+- `backend` – builds `backend/Dockerfile`, applies migrations, seeds initial data and runs the API on
+  port 5000
+- `allocation-worker` and `notification-worker` – run the compiled/TypeScript workers with the same
+  backend image and environment
+- `frontend` – builds `frontend/Dockerfile` (Next.js production build) and serves port 3000 with
+  `BACKEND_URL=http://backend:5000` and `SOCKET_URL` (default `http://localhost:5000`, override with
+  `$env:SOCKET_URL="https://api.your-domain.example"` for a remote host)
+
+Open <http://localhost:3000>. `SOCKET_URL` must be the browser-reachable backend origin (use HTTPS/WSS
+behind TLS), while `BACKEND_URL` is the server-to-server URL used by the Next.js proxy. Stop with
+`docker compose down`; add `-v` to also remove the database volume.
+
+## Deployment details and submission notes
+
+- **Database**: any PostgreSQL 17 instance (for example Neon, Supabase, Render, Railway or a VPS).
+  Set `DATABASE_URL`, then run `npx prisma migrate deploy` and seed with
+  `node node_modules/tsx/dist/cli.mjs prisma/seed.ts` (or the compose startup command).
+- **Backend**: deploy `backend/Dockerfile` or run `npm ci && npx prisma generate && npm start` on Node 24
+  with `HOST=0.0.0.0`, `PORT`, database, Razorpay, test-tools and optional SMTP variables. Ensure
+  WebSocket traffic to `/socket.io/` is supported by the host/proxy. Run both workers alongside the API.
+- **Frontend**: deploy `frontend/Dockerfile` (or `npm ci && npm run build && npm start` on Node 24) with
+  runtime env `BACKEND_URL` pointing to the backend and `SOCKET_URL` pointing to the browser-reachable
+  backend origin. The Next.js app uses the App Router and proxies `/api/*` so the browser talks to the
+  same origin for REST calls.
+- **Security notes**: the dashboard is intentionally a public common testing dashboard as specified in
+  the assignment; `/test-tools` actions are protected by the shared key check on the server. Replace all
+  example keys before publishing. The Razorpay secret and SMTP credentials must only be set as server
+  environment variables and never committed (`.env` files are git-ignored).
+- **Live demo URL and GitHub repository**: publishing requires the project owner's hosting account and
+  GitHub credentials/remote, which are not available inside this workspace, so the live URL and remote
+  repository creation remain manual submission steps. The application itself, Docker images/compose,
+  migrations, seed data, tests and documentation are ready for that deployment.
+
+## Assignment requirement checklist
+
+| Requirement | Implementation |
+| --- | --- |
+| Frontend Next.js (React) | `frontend/` Next.js 16 App Router + React 19 client components |
+| Real database, no in-memory/JSON/SQLite | PostgreSQL + Prisma migrations, seed and persistent allocation rules |
+| 3 services, 8 providers, quota 10 | `backend/prisma/seed.ts` |
+| `/request-service` form + validation + duplicate rule | Next.js form + `POST /api/enquiries` + `@@id([mobile, serviceId])` |
+| Mandatory + fair rotation allocation, no duplicates, quota, inactive skip, pending reason | `backend/src/services/allocation.ts` + `AllocationRule` |
+| `/dashboard` all providers, quota/total/remaining, lead list, search/filter/pagination | `frontend/app/dashboard/page.tsx` + `components/ProviderSection.tsx` + `/api/providers*` |
+| Automatic dashboard updates | Socket.IO + PostgreSQL `LISTEN/NOTIFY` |
+| Subscription + payment signature validation, duplicate prevention, failed payments, event history | Checkout order/verify + protected test-tools simulation + `Payment`/`PaymentEvent` |
+| Testing functionality protected | `TEST_TOOLS_KEY` required on `/api/test-tools/*` and key gate on `/test-tools` |
+| 20 simultaneous leads reliability | Serializable transactions, row locks, unique keys, retry logic + isolated tests |
+| Notification failure record + safe retry | `Notification` jobs + notification worker + test-tools retry |
+| `/test-tools` panel features | `frontend/components/TestToolsPanel.tsx` |
+| Installation, API docs, DB design, allocation/concurrency, webhook security/duplicate explanations | this README |

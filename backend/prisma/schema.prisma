@@ -1,0 +1,117 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Service {
+  id        Int               @id
+  name      String            @unique
+  providers ProviderService[]
+  enquiries Enquiry[]
+  rule      AllocationRule?
+}
+
+model Provider {
+  id           Int               @id
+  name         String
+  active       Boolean           @default(true)
+  subscriptionStatus String      @default("INACTIVE")
+  monthlyLimit Int               @default(10)
+  totalLeadsReceived Int         @default(0)
+  remainingQuota Int             @default(10)
+  quotaMonth String?
+  services     ProviderService[]
+  assignments  Assignment[]
+  quotas       MonthlyQuota[]
+  payments     Payment[]
+}
+
+model ProviderService {
+  providerId Int
+  serviceId  Int
+  provider   Provider @relation(fields: [providerId], references: [id])
+  service    Service  @relation(fields: [serviceId], references: [id])
+  @@id([providerId, serviceId])
+}
+
+model Enquiry {
+  id          String       @unique @default(cuid())
+  customer    String
+  mobile      String
+  city        String
+  description String
+  serviceId   Int
+  service     Service      @relation(fields: [serviceId], references: [id])
+  status      String       @default("Pending")
+  reason      String?
+  createdAt   DateTime     @default(now())
+  assignments Assignment[]
+  @@id([mobile, serviceId])
+}
+
+model Assignment {
+  id            String        @id @default(cuid())
+  enquiryId     String
+  providerId    Int
+  enquiry       Enquiry       @relation(fields: [enquiryId], references: [id])
+  provider      Provider      @relation(fields: [providerId], references: [id])
+  receivedAt    DateTime      @default(now())
+  notification  Notification?
+  @@unique([enquiryId, providerId])
+}
+
+model MonthlyQuota {
+  providerId Int
+  month      String
+  used       Int      @default(0)
+  provider   Provider @relation(fields: [providerId], references: [id])
+  @@id([providerId, month])
+}
+
+model AllocationRule {
+  serviceId                   Int     @id
+  mandatoryProviderId         Int
+  secondMandatoryProviderId   Int?
+  rotationPool                String
+  rotationIndex               Int     @default(0)
+  service                     Service @relation(fields: [serviceId], references: [id])
+}
+
+model Payment {
+  id         String         @id @default(cuid())
+  providerId Int
+  provider   Provider       @relation(fields: [providerId], references: [id])
+  status     String         @default("PENDING")
+  amount     Int            @default(10000)
+  currency   String         @default("INR")
+  razorpayOrderId String?   @unique
+  razorpayPaymentId String? @unique
+  createdAt  DateTime       @default(now())
+  updatedAt  DateTime       @updatedAt
+  events     PaymentEvent[]
+}
+
+model PaymentEvent {
+  id        String   @id
+  paymentId String
+  payment   Payment  @relation(fields: [paymentId], references: [id])
+  status    String
+  createdAt DateTime @default(now())
+}
+
+model Notification {
+  id           String     @id @default(cuid())
+  assignmentId String     @unique
+  assignment   Assignment @relation(fields: [assignmentId], references: [id])
+  status       String     @default("PENDING")
+  attempts     Int        @default(0)
+  lastError    String?
+}
+
+
+
+

@@ -1,0 +1,82 @@
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: prowider
+    volumes:
+      - prowider_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d prowider"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  backend:
+    build: ./backend
+    environment: &backend-env
+      DATABASE_URL: postgresql://postgres:password@postgres:5432/prowider?schema=public
+      HOST: 0.0.0.0
+      PORT: "5000"
+      RAZORPAY_KEY_ID: ${RAZORPAY_KEY_ID:-}
+      RAZORPAY_KEY_SECRET: ${RAZORPAY_KEY_SECRET:-}
+      TEST_TOOLS_KEY: ${TEST_TOOLS_KEY:-change_me_test_tools_key}
+      TEST_PAYMENT_SECRET: ${TEST_PAYMENT_SECRET:-change_me_test_payment_secret}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_HOST: ${SMTP_HOST:-smtp.gmail.com}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      NOTIFICATION_FROM: ${NOTIFICATION_FROM:-}
+      PROVIDER_EMAILS: ${PROVIDER_EMAILS:-}
+    command: >
+      sh -c "npx prisma migrate deploy &&
+             node node_modules/tsx/dist/cli.mjs prisma/seed.ts &&
+             node node_modules/tsx/dist/cli.mjs src/index.ts"
+    ports:
+      - "5000:5000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:5000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  allocation-worker:
+    build: ./backend
+    command: sh -c "node node_modules/tsx/dist/cli.mjs src/workers/allocation.ts"
+    environment: *backend-env
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  notification-worker:
+    build: ./backend
+    command: sh -c "node node_modules/tsx/dist/cli.mjs src/workers/notifications.ts"
+    environment: *backend-env
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  frontend:
+    build: ./frontend
+    environment:
+      BACKEND_URL: http://backend:5000
+      SOCKET_URL: ${SOCKET_URL:-http://localhost:5000}
+    ports:
+      - "3000:3000"
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  prowider_pgdata:

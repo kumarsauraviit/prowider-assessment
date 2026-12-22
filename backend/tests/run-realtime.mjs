@@ -1,0 +1,77 @@
+﻿import { execFileSync, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import pg from 'pg';
+
+try {
+  process.loadEnvFile('.env');
+} catch {
+  // Environment variables may be supplied by the shell instead of backend/.env.
+}
+if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required (set backend/.env or the environment)');
+const url = new URL(process.env.DATABASE_URL);
+if (!['127.0.0.1', 'localhost'].includes(url.hostname)) {
+  throw new Error('The isolated test runner only runs against a local PostgreSQL server');
+}
+
+const name = 'prowider_test_' + randomBytes(6).toString('hex');
+const adminUrl = new URL(url.toString());
+adminUrl.pathname = '/postgres';
+adminUrl.search = '';
+const admin = new pg.Client({ connectionString: adminUrl.toString() });
+let connected = false;
+let created = false;
+let server;
+
+try {
+  await admin.connect();
+  connected = true;
+  await admin.query(`CREATE DATABASE "${name}"`);
+  created = true;
+  url.pathname = '/' + name;
+
+  const env = {
+    ...process.env,
+    DATABASE_URL: url.toString(),
+    PORT: '5501',
+    TEST_API_URL: 'http://127.0.0.1:5501',
+    TEST_TOOLS_KEY: 'isolated-test-tools-key',
+    TEST_PAYMENT_SECRET: 'isolated-test-payment-secret',
+  };
+  const run = (args) => execFileSync(process.execPath, args, { env, stdio: 'inherit' });
+  run(['node_modules/prisma/build/index.js', 'migrate', 'deploy']);
+  run(['node_modules/tsx/dist/cli.mjs', 'prisma/seed.ts']);
+  server = spawn(process.execPath, ['node_modules/tsx/dist/cli.mjs', 'src/index.ts'], { env, stdio: 'inherit' });
+
+  let ready = false;
+  for (let i = 0; i < 80; i++) {
+    try {
+      if ((await fetch(env.TEST_API_URL + '/health')).ok) {
+        ready = true;
+        break;
+      }
+    } catch {}
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  if (!ready) throw new Error('Test server did not start');
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+
+  run(['node_modules/tsx/dist/cli.mjs', 'tests/payment-verification.ts']);
+  run(['node_modules/tsx/dist/cli.mjs', 'tests/subscriptions.ts']);
+  run(['node_modules/tsx/dist/cli.mjs', 'tests/realtime.ts']);
+  run(['node_modules/tsx/dist/cli.mjs', 'tests/test-panel.ts']);
+  run(['node_modules/tsx/dist/cli.mjs', 'tests/test-tools.ts']);
+  run(['node_modules/tsx/dist/cli.mjs', 'tests/payment-results.ts']);
+} finally {
+  if (server) {
+    server.kill();
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+  if (created) {
+    try {
+      await admin.query(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);
+    } catch (error) {
+      console.error('Unable to drop temporary test database', name, error instanceof Error ? error.message : '');
+    }
+  }
+  if (connected) await admin.end().catch(() => {});
+}

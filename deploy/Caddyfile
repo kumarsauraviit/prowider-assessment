@@ -1,0 +1,14 @@
+{$DOMAIN} {
+	encode zstd gzip
+
+	# Socket.IO must reach the backend directly. Caddy proxies the WebSocket upgrade.
+	handle /socket.io/* {
+		reverse_proxy backend:5000
+	}
+
+	# Everything else is served by the Next.js frontend, including /api/*,
+	# which the Next.js server proxies to the backend over the private network.
+	handle {
+		reverse_proxy frontend:3000
+	}
+}
