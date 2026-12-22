@@ -101,7 +101,7 @@ openssl rand -hex 32
 Generate secrets on Windows PowerShell:
 
 ```powershell
-[Convert]::ToHexString((1..32 | ForEach-Object { Get-Random -Maximum 256 }))
+-join ((1..32) | ForEach-Object { '{0:x2}' -f (Get-Random -Maximum 256) })
 ```
 
 `deploy/env.production` is git-ignored. Keep it that way.
