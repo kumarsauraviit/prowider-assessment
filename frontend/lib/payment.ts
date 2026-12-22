@@ -11,7 +11,6 @@ type RazorpayResponse = {
 
 type RazorpayFailure = {
   error?: {
-    metadata?: { order_id?: string; payment_id?: string };
     description?: string;
   };
 };

@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useState, type FormEvent } from 'react';
-import { api, formatDate } from '@/lib/api';
+import { api, formatDate, statusBadgeClass } from '@/lib/api';
 import { startSubscriptionCheckout, type PaymentStatusKind } from '@/lib/payment';
 import type { LeadPage, ProviderSummary } from '@/lib/types';
 
@@ -50,7 +50,6 @@ export function ProviderSection({ provider, refreshToken, onProviderChange }: Pr
       })
       .catch((error: unknown) => {
         if (!active) return;
-        if (error instanceof DOMException && error.name === 'AbortError') return;
         setLeadsError(error instanceof Error ? error.message : 'Unable to load leads.');
       })
       .finally(() => {
@@ -113,11 +112,7 @@ export function ProviderSection({ provider, refreshToken, onProviderChange }: Pr
           <span className={provider.active ? 'badge good' : 'badge bad'}>
             {provider.active ? 'Active' : 'Inactive'}
           </span>
-          <span
-            className={
-              provider.subscriptionStatus === 'ACTIVE' ? 'badge good' : 'badge neutral'
-            }
-          >
+          <span className={statusBadgeClass(provider.subscriptionStatus)}>
             Subscription: {provider.subscriptionStatus ?? 'Unknown'}
           </span>
         </div>

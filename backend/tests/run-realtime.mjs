@@ -99,6 +99,8 @@ try {
 
   run(['node_modules/tsx/dist/cli.mjs', 'tests/payment-verification.ts']);
   run(['node_modules/tsx/dist/cli.mjs', 'tests/subscriptions.ts']);
+  run(['node_modules/tsx/dist/cli.mjs', 'tests/allocation.ts']);
+  run(['node_modules/tsx/dist/cli.mjs', 'tests/dashboard.ts']);
   run(['node_modules/tsx/dist/cli.mjs', 'tests/auth.ts']);
   run(['node_modules/tsx/dist/cli.mjs', 'tests/realtime.ts']);
   run(['node_modules/tsx/dist/cli.mjs', 'tests/test-panel.ts']);

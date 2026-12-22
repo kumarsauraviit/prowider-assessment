@@ -57,6 +57,13 @@ export async function api<T>(path: string, options: ApiOptions = {}): Promise<T>
   return data as T;
 }
 
+export function statusBadgeClass(status: string | null | undefined): string {
+  if (status === 'SENT' || status === 'SUCCESS' || status === 'ACTIVE') return 'badge good';
+  if (status === 'FAILED') return 'badge bad';
+  if (status === 'PENDING' || status === 'QUEUED') return 'badge pending';
+  return 'badge neutral';
+}
+
 export function formatDate(value: string | null | undefined): string {
   if (!value) return '—';
   const date = new Date(value);

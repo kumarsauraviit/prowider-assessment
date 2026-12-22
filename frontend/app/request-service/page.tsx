@@ -93,7 +93,7 @@ export default function RequestServicePage() {
     <div className="stack narrow">
       <header className="page-header">
         <div>
-          <p className="eyebrow">Feature 1 · Public enquiry form</p>
+          <p className="eyebrow">Feature 1 · Customer enquiry form</p>
           <h1>Request a service</h1>
           <p className="lede">
             Submit an enquiry and Prowider automatically distributes it to three eligible providers. The same

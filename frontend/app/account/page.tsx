@@ -3,16 +3,8 @@
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useCallback, useEffect, useState } from 'react';
-import { ApiError, api, formatDate } from '@/lib/api';
-
-type AuthUser = {
-  id: string;
-  name: string;
-  email: string;
-  role: string;
-  providerId: number | null;
-  createdAt: string;
-};
+import { ApiError, api, formatDate, statusBadgeClass } from '@/lib/api';
+import type { AuthUser } from '@/lib/types';
 
 type ProviderOption = { id: number; name: string };
 
@@ -33,13 +25,6 @@ type TestEmailResponse = {
   message: string;
   email: { id: string; to: string; subject: string; status: string };
 };
-
-function statusClass(status: string): string {
-  if (status === 'SENT') return 'badge good';
-  if (status === 'FAILED') return 'badge bad';
-  if (status === 'PENDING' || status === 'QUEUED') return 'badge pending';
-  return 'badge neutral';
-}
 
 export default function AccountPage() {
   const router = useRouter();
@@ -372,7 +357,7 @@ export default function AccountPage() {
                     </td>
                     <td>{email.template}</td>
                     <td>
-                      <span className={statusClass(email.status)}>{email.status}</span>
+                      <span className={statusBadgeClass(email.status)}>{email.status}</span>
                     </td>
                     <td>{email.attempts}</td>
                     <td>{formatDate(email.createdAt)}</td>

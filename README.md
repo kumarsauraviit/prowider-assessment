@@ -103,8 +103,10 @@ through the protected `/api/email-relay` route on Vercel, which sends over the c
 │  │  │  ├─ payment-simulation.ts    # Protected signature simulation + payment history
 │  │  │  ├─ auth.ts             # Password hashing, sessions, cookie helpers
 │  │  │  ├─ email-config.ts     # SMTP config + direct/relay delivery helper
+│  │  │  ├─ provider-email.ts   # Provider recipient resolution + lead email content
 │  │  │  ├─ email-queue.ts      # BullMQ queue/worker, EmailLog history, retries
 │  │  │  ├─ notifications.ts    # Provider notification queue + polling fallback
+│  │  │  ├─ provider-quota.ts   # Shared provider quota snapshot for payments
 │  │  │  └─ retry-pending.ts    # Retry pending allocations
 │  │  ├─ workers/
 │  │  │  ├─ allocation.ts       # Periodic pending-allocation retry
@@ -125,6 +127,7 @@ through the protected `/api/email-relay` route on Vercel, which sends over the c
 │  │  ├─ api/email-relay/route.ts # Protected SMTP relay for the BullMQ worker
 │  │  ├─ config/route.ts        # Runtime Socket.IO URL for the browser
 │  │  ├─ page.tsx, layout.tsx, globals.css
+│  ├─ proxy.ts                  # Redirects visitors without a session cookie to /login
 │  ├─ components/               # ProviderSection, TestToolsPanel, Nav
 │  ├─ lib/                      # API client, types, Razorpay checkout, realtime client
 │  ├─ Dockerfile
@@ -272,7 +275,7 @@ If a cookie is stale/invalid, the first API call returns `401` and the client re
   link the account to Provider 1–8 (provider lead emails then go to the registered email), a **Send test
   email** button, and email delivery history (`welcome`, `test`, `enquiry-received`) with status,
   attempts, retry button for failed emails, and last error.
-- **`/request-service`** - public enquiry form. All fields are required and validated on the client and
+- **`/request-service`** - enquiry form for signed-in users. All fields are required and validated on the client and
   server. A successful response shows the enquiry ID, status (`Registered` or `Pending` with reason) and a
   link to the live dashboard. Duplicate mobile + service shows an error.
 - **`/dashboard`** – summary stats and all provider sections. Each section shows name, services, active and
@@ -564,20 +567,22 @@ node tests/run-realtime.mjs
 ```
 
 The isolated test runner requires a local PostgreSQL reachable from `DATABASE_URL` (it refuses remote
-hosts), creates a uniquely named temporary database, applies all 9 migrations, seeds it, starts an API
-server on port 5501 with SMTP and Redis disabled, runs the test files, and drops the temporary database.
-BullMQ/SMTP delivery was additionally verified against a local Redis + Mailpit SMTP capture server and
-against the deployed Vercel relay with the real SMTP account. Tests cover:
+hosts), creates a uniquely named temporary database, applies all migrations (10 currently), seeds it,
+starts an API server on port 5501 with SMTP and Redis disabled, runs the test files, and drops the
+temporary database. BullMQ/SMTP delivery was additionally verified against a local Redis + Mailpit SMTP
+capture server and against the deployed Vercel relay with the real SMTP account. Tests cover:
 
 - `tests/payment-verification.ts` – HMAC signature helper with valid/tampered/malformed signatures
 - `tests/subscriptions.ts` – pending subscription creation, verification input validation, webhook route
   absence (`404`)
+- `tests/allocation.ts` – transactional allocation, pending → registered transition and repeat-allocation
+  idempotency, with rollback
+- `tests/dashboard.ts` – provider/enquiry/dashboard read queries and quota exhaustion fixtures, with rollback
 - `tests/auth.ts` – registration, password hashing, duplicate/validation errors, session cookies,
-  login/logout, authenticated email history and session deletion; verifies anonymous access to
-  dashboard/provider/enquiry/test-tools/realtime-token endpoints returns `401` and obtains a realtime token
-- `tests/realtime.ts` – also verifies Socket.IO rejects connections without a valid realtime token
-- `tests/realtime.ts` – Socket.IO provider/admin routing, pending allocation and retry, concurrent
-  submissions, reconnect data recovery
+  login/logout, authenticated email history, provider association link/unlink and session deletion;
+  verifies anonymous access to dashboard/provider/enquiry/test-tools/realtime-token endpoints returns `401`
+- `tests/realtime.ts` – Socket.IO token enforcement (unauthorized clients rejected), provider/admin
+  routing, pending allocation and retry, concurrent submissions, reconnect data recovery
 - `tests/test-panel.ts` – simultaneous batches of 1, 10 and 20 leads: three distinct assignments for
   registered leads, quota limits, no overwrites
 - `tests/test-tools.ts` – test-tools key protection, invalid signature rejection without state change,
@@ -676,8 +681,8 @@ behind TLS), while `BACKEND_URL` is the server-to-server URL used by the Next.js
   backend origin. The Next.js app uses the App Router and proxies `/api/*` (including cookies for auth) so
   the browser talks to the same origin for REST calls. The `/api/email-relay` route uses SMTP variables
   and `EMAIL_RELAY_KEY` only when acting as the mail egress relay for the backend.
-- **Security notes**: the dashboard is intentionally a public common testing dashboard as specified in
-  the assignment; `/test-tools` actions are protected by the shared key check on the server. Replace all
+- **Security notes**: all service pages, REST endpoints and Socket.IO connections require a signed-in
+  user; `/test-tools` actions additionally require the shared key check on the server. Replace all
   example keys before publishing. The Razorpay secret and SMTP credentials must only be set as server
   environment variables and never committed (`.env` files are git-ignored).
 - **Live demo URL and GitHub repository**: the deployed frontend is

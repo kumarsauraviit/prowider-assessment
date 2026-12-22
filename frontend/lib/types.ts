@@ -1,3 +1,12 @@
+export type AuthUser = {
+  id: string;
+  name: string;
+  email: string;
+  role: string;
+  providerId: number | null;
+  createdAt: string;
+};
+
 export type Service = {
   id: number;
   name: string;

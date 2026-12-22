@@ -1,8 +1,8 @@
 import crypto from 'node:crypto';
 import { db } from '../db.js';
-import { monthKey } from './allocation.js';
 import { applyPaymentResult } from './payment-results.js';
 import { verifyCheckoutSignature } from './payment-verification.js';
+import { providerQuotaSnapshot } from './provider-quota.js';
 
 export type SimulationOutcome = 'success' | 'failed' | 'invalid-signature';
 
@@ -28,21 +28,6 @@ function sign(orderId: string, paymentId: string, secret: string) {
 function corrupt(signature: string) {
   const first = signature[0] === 'a' ? 'b' : 'a';
   return first + signature.slice(1);
-}
-
-async function snapshot(providerId: number) {
-  const month = monthKey();
-  const provider = await db.provider.findUniqueOrThrow({
-    where: { id: providerId },
-    include: { quotas: { where: { month } } },
-  });
-  const used = provider.quotas[0]?.used ?? 0;
-  return {
-    subscriptionStatus: provider.subscriptionStatus,
-    monthlyLimit: provider.monthlyLimit,
-    used,
-    remaining: Math.max(0, provider.monthlyLimit - used),
-  };
 }
 
 // Shared callback processor: validates the shared-secret signature before changing any state,
@@ -108,14 +93,17 @@ export async function simulatePayment(providerId: number, outcome: SimulationOut
   const signature = sign(orderId, paymentId, secret);
 
   if (outcome === 'invalid-signature') {
-    const before = await snapshot(providerId);
+    const before = await providerQuotaSnapshot(providerId);
     const rejected = await processSimulatedCallback({
       orderId,
       paymentId,
       signature: corrupt(signature),
       status: 'SUCCESS',
     });
-    const after = await snapshot(providerId);
+    const after = await providerQuotaSnapshot(providerId);
+    if (!before || !after) {
+      return { status: 404, body: { error: 'Provider not found.' } };
+    }
     return {
       status: 200,
       body: {
@@ -150,7 +138,10 @@ export async function simulatePayment(providerId: number, outcome: SimulationOut
   if (!processed.ok) {
     return { status: processed.status, body: { error: processed.error, code: processed.code } };
   }
-  const snapshotAfter = await snapshot(providerId);
+  const snapshotAfter = await providerQuotaSnapshot(providerId);
+  if (!snapshotAfter) {
+    return { status: 404, body: { error: 'Provider not found.' } };
+  }
   const eventCount = await db.paymentEvent.count({ where: { paymentId: payment.id } });
   return {
     status: 200,
@@ -243,7 +234,10 @@ export async function duplicateSimulatedPayment(providerId: number, paymentRecor
     return { status: processed.status, body: { error: processed.error, code: processed.code } };
   }
   const eventCount = await db.paymentEvent.count({ where: { paymentId: payment.id } });
-  const snapshotAfter = await snapshot(providerId);
+  const snapshotAfter = await providerQuotaSnapshot(providerId);
+  if (!snapshotAfter) {
+    return { status: 404, body: { error: 'Provider not found.' } };
+  }
   return {
     status: 200,
     body: {

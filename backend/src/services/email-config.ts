@@ -8,10 +8,6 @@ export type SmtpConfig = {
   from: string;
 };
 
-export type NotificationConfig = SmtpConfig & {
-  addresses: Record<string, string>;
-};
-
 export function smtpConfig(): SmtpConfig | null {
   const user = process.env.SMTP_USER?.trim();
   const pass = process.env.SMTP_PASS?.trim();
@@ -41,14 +37,7 @@ export function providerAddresses(): Record<string, string> | null {
   }
 }
 
-export function notificationConfig(): NotificationConfig | null {
-  const smtp = smtpConfig();
-  const addresses = providerAddresses();
-  if (!smtp || !addresses) return null;
-  return { ...smtp, addresses };
-}
-
-export function createMailTransport(config: SmtpConfig) {
+function createMailTransport(config: SmtpConfig) {
   return nodemailer.createTransport({
     host: config.host,
     port: config.port,
@@ -60,17 +49,13 @@ export function createMailTransport(config: SmtpConfig) {
   });
 }
 
-export type OutgoingMail = {
+type OutgoingMail = {
   to: string;
   subject: string;
   text: string;
   html?: string;
   messageId?: string;
 };
-
-export function emailRelayConfigured(): boolean {
-  return Boolean(process.env.EMAIL_RELAY_URL?.trim() && process.env.EMAIL_RELAY_KEY?.trim());
-}
 
 /**
  * Sends a message using the configured delivery path:

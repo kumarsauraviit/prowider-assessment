@@ -4,14 +4,7 @@ import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import { api } from '@/lib/api';
-
-type AuthUser = {
-  id: string;
-  name: string;
-  email: string;
-  role: string;
-  createdAt: string;
-};
+import type { AuthUser } from '@/lib/types';
 
 const links = [
   { href: '/dashboard', label: 'Dashboard' },

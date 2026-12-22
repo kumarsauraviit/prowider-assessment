@@ -1,15 +1,12 @@
 import { Queue, Worker, type Job } from 'bullmq';
 import type { EmailLog } from '@prisma/client';
 import { db } from '../db.js';
-import {
-  deliverMail,
-  providerAddresses,
-  smtpConfig,
-} from './email-config.js';
+import { deliverMail, smtpConfig } from './email-config.js';
+import { buildProviderLeadEmail, resolveProviderRecipient } from './provider-email.js';
 
-export const EMAIL_QUEUE_NAME = 'prowider-emails';
+const EMAIL_QUEUE_NAME = 'prowider-emails';
 
-export type EmailJobData =
+type EmailJobData =
   | { kind: 'user-welcome'; logId: string }
   | { kind: 'user-test'; logId: string }
   | { kind: 'user-enquiry-received'; logId: string }
@@ -50,7 +47,7 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   });
 }
 
-export function getEmailQueue(): Queue<EmailJobData> | null {
+function getEmailQueue(): Queue<EmailJobData> | null {
   if (!isEmailQueueConfigured()) return null;
   if (emailQueue) return emailQueue;
   const connection = connectionOptions();
@@ -97,13 +94,8 @@ export async function enqueueEmailLog(logId: string): Promise<boolean> {
         : log.template === 'enquiry-received'
           ? 'user-enquiry-received'
           : 'user-test';
-    const jobName: EmailJobData['kind'] = kind;
     await withTimeout(
-      queue.add(
-        jobName,
-        { kind, logId } as EmailJobData,
-        { jobId },
-      ),
+      queue.add(kind, { kind, logId } as EmailJobData, { jobId }),
       6_000,
     );
     await db.emailLog.updateMany({
@@ -229,6 +221,18 @@ function appUrl(): string {
   return (process.env.APP_URL ?? 'http://localhost:3000').replace(/\/+$/, '');
 }
 
+async function recordEmailFailure(logId: string, message: string): Promise<void> {
+  await db.emailLog.update({
+    where: { id: logId },
+    data: {
+      status: 'FAILED',
+      attempts: { increment: 1 },
+      lastError: message.slice(0, 500),
+      sentAt: null,
+    },
+  });
+}
+
 async function deliverUserEmail(logId: string): Promise<{ status: string }> {
   const log = await db.emailLog.findUnique({
     where: { id: logId },
@@ -239,14 +243,7 @@ async function deliverUserEmail(logId: string): Promise<{ status: string }> {
 
   const config = smtpConfig();
   if (!config) {
-    await db.emailLog.update({
-      where: { id: log.id },
-      data: {
-        status: 'FAILED',
-        attempts: { increment: 1 },
-        lastError: 'SMTP is not configured',
-      },
-    });
+    await recordEmailFailure(log.id, 'SMTP is not configured');
     throw new Error('SMTP is not configured');
   }
 
@@ -311,15 +308,10 @@ async function deliverUserEmail(logId: string): Promise<{ status: string }> {
     });
     return { status: 'SENT' };
   } catch (error) {
-    await db.emailLog.update({
-      where: { id: log.id },
-      data: {
-        status: 'FAILED',
-        attempts: { increment: 1 },
-        lastError: error instanceof Error ? error.message.slice(0, 500) : 'Delivery failed',
-        sentAt: null,
-      },
-    });
+    await recordEmailFailure(
+      log.id,
+      error instanceof Error ? error.message : 'Delivery failed',
+    );
     throw error;
   }
 }
@@ -389,12 +381,7 @@ async function deliverProviderNotification(
   const enquiry = assignment.enquiry;
   // Recipient priority: the registered user linked to this provider, then the
   // optional PROVIDER_EMAILS environment fallback.
-  const linkedUser = await db.user.findFirst({
-    where: { providerId: assignment.providerId },
-    select: { email: true },
-  });
-  const fallbackAddress = providerAddresses()?.[String(assignment.providerId)];
-  const to = linkedUser?.email ?? fallbackAddress;
+  const to = await resolveProviderRecipient(assignment.providerId);
   if (!to) {
     // No recipient exists yet. This is not a transient delivery failure, so do not
     // waste five BullMQ retries; record it as failed until the provider mapping exists.
@@ -412,9 +399,7 @@ async function deliverProviderNotification(
   try {
     await deliverMail(config, {
       to,
-      subject: `New ${enquiry.service.name} enquiry`,
-      text: `${enquiry.customer}\n${enquiry.mobile}\n${enquiry.city}\n${enquiry.description}`,
-      messageId: `<${current.id}@prowider.local>`,
+      ...buildProviderLeadEmail(enquiry, current.id),
     });
     await db.notification.update({
       where: { id: current.id },
@@ -436,7 +421,7 @@ async function deliverProviderNotification(
   }
 }
 
-export async function processEmailJob(job: Job<EmailJobData>): Promise<{ status: string }> {
+async function processEmailJob(job: Job<EmailJobData>): Promise<{ status: string }> {
   if (job.data.kind === 'provider-notification') {
     const maxAttempts = typeof job.opts.attempts === 'number' ? job.opts.attempts : JOB_OPTIONS.attempts;
     const finalAttempt = job.attemptsMade + 1 >= maxAttempts;
@@ -465,15 +450,4 @@ export function startEmailWorker(): Worker<EmailJobData> | null {
   });
   console.log('BullMQ email worker started');
   return emailWorker;
-}
-
-export async function closeEmailQueue(): Promise<void> {
-  if (emailWorker) {
-    await emailWorker.close();
-    emailWorker = null;
-  }
-  if (emailQueue) {
-    await emailQueue.close();
-    emailQueue = null;
-  }
 }

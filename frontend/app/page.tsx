@@ -18,7 +18,7 @@ export default function HomePage() {
         <Link href="/request-service" className="tile">
           <span className="tile-icon">01</span>
           <h2>Request service</h2>
-          <p>Public enquiry form with duplicate protection for the same mobile number and service.</p>
+          <p>Enquiry form for signed-in users with duplicate protection for the same mobile number and service.</p>
           <span className="tile-link">Open enquiry form →</span>
         </Link>
         <Link href="/dashboard" className="tile">

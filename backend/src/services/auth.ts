@@ -10,8 +10,16 @@ const scryptAsync = promisify(crypto.scrypt) as (
   keylen: number,
 ) => Promise<Buffer>;
 
-export const SESSION_COOKIE = 'prowider_session';
+const SESSION_COOKIE = 'prowider_session';
 const PASSWORD_KEY_LENGTH = 64;
+const PUBLIC_USER_SELECT = {
+  id: true,
+  name: true,
+  email: true,
+  role: true,
+  providerId: true,
+  createdAt: true,
+} as const;
 
 export class AuthError extends Error {
   status: number;
@@ -52,8 +60,12 @@ function toPublicUser(user: {
   };
 }
 
-export function normalizeEmail(value: string): string {
+function normalizeEmail(value: string): string {
   return value.trim().toLowerCase();
+}
+
+function hashToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
 }
 
 function sessionTtlSeconds(): number {
@@ -62,13 +74,13 @@ function sessionTtlSeconds(): number {
   return Math.floor(days * 24 * 60 * 60);
 }
 
-export async function hashPassword(password: string): Promise<string> {
+async function hashPassword(password: string): Promise<string> {
   const salt = crypto.randomBytes(16).toString('hex');
   const derived = await scryptAsync(password, salt, PASSWORD_KEY_LENGTH);
   return `scrypt$${salt}$${derived.toString('hex')}`;
 }
 
-export async function verifyPassword(password: string, stored: string): Promise<boolean> {
+async function verifyPassword(password: string, stored: string): Promise<boolean> {
   const parts = stored.split('$');
   if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
   const [, salt, expectedHex] = parts;
@@ -82,7 +94,7 @@ export async function verifyPassword(password: string, stored: string): Promise<
   }
 }
 
-export function validateRegistration(input: {
+function validateRegistration(input: {
   name: unknown;
   email: unknown;
   password: unknown;
@@ -117,7 +129,7 @@ export async function registerUser(input: {
   try {
     const user = await db.user.create({
       data: { name, email, passwordHash },
-      select: { id: true, name: true, email: true, role: true, providerId: true, createdAt: true },
+      select: PUBLIC_USER_SELECT,
     });
     return toPublicUser(user);
   } catch (error) {
@@ -146,13 +158,53 @@ export async function loginUser(input: {
 
 export async function createSession(userId: string): Promise<{ token: string; expiresAt: Date }> {
   const token = crypto.randomBytes(32).toString('base64url');
-  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
   const expiresAt = new Date(Date.now() + sessionTtlSeconds() * 1000);
-  await db.session.create({ data: { tokenHash, userId, expiresAt } });
+  await db.session.create({ data: { tokenHash: hashToken(token), userId, expiresAt } });
   return { token, expiresAt };
 }
 
-export function parseCookies(header: string | undefined): Record<string, string> {
+export async function updateUserProvider(
+  userId: string,
+  rawProviderId: unknown,
+): Promise<{ user: PublicUser; message: string }> {
+  let providerId: number | null;
+  if (rawProviderId === null || rawProviderId === '' || rawProviderId === undefined) {
+    providerId = null;
+  } else {
+    providerId = Number(rawProviderId);
+    if (!Number.isSafeInteger(providerId) || providerId < 1 || providerId > 2147483647) {
+      throw new AuthError('providerId must be a provider number or null.', 400, 'INVALID_PROVIDER_ID');
+    }
+  }
+  if (providerId !== null) {
+    const provider = await db.provider.findUnique({ where: { id: providerId }, select: { id: true } });
+    if (!provider) {
+      throw new AuthError('Provider not found.', 404, 'PROVIDER_NOT_FOUND');
+    }
+  }
+  try {
+    const updated = await db.user.update({
+      where: { id: userId },
+      data: { providerId },
+      select: PUBLIC_USER_SELECT,
+    });
+    const user = toPublicUser(updated);
+    return {
+      user,
+      message:
+        providerId === null
+          ? 'Provider association removed.'
+          : `Linked to Provider ${providerId}. Provider lead emails will be sent to ${user.email}.`,
+    };
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+      throw new AuthError('This provider is already linked to another account.', 409, 'PROVIDER_ALREADY_LINKED');
+    }
+    throw error;
+  }
+}
+
+function parseCookies(header: string | undefined): Record<string, string> {
   if (!header) return {};
   const result: Record<string, string> = {};
   for (const part of header.split(';')) {
@@ -178,12 +230,9 @@ function sessionTokenFromRequest(req: IncomingMessage): string | null {
 export async function getSessionUser(req: IncomingMessage): Promise<PublicUser | null> {
   const token = sessionTokenFromRequest(req);
   if (!token) return null;
-  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
   const session = await db.session.findUnique({
-    where: { tokenHash },
-    include: {
-      user: { select: { id: true, name: true, email: true, role: true, providerId: true, createdAt: true } },
-    },
+    where: { tokenHash: hashToken(token) },
+    include: { user: { select: PUBLIC_USER_SELECT } },
   });
   if (!session) return null;
   if (session.expiresAt.getTime() <= Date.now()) {
@@ -196,8 +245,7 @@ export async function getSessionUser(req: IncomingMessage): Promise<PublicUser |
 export async function deleteSessionFromRequest(req: IncomingMessage): Promise<void> {
   const token = sessionTokenFromRequest(req);
   if (!token) return;
-  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
-  await db.session.deleteMany({ where: { tokenHash } });
+  await db.session.deleteMany({ where: { tokenHash: hashToken(token) } });
 }
 
 function secureFlag(): string {

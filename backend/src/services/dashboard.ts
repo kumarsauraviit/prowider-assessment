@@ -1,13 +1,13 @@
 ﻿import { Prisma } from '@prisma/client';
 import { db as defaultDb } from '../db.js';
+import { monthKey } from './allocation.js';
 
 const paging = (q: URLSearchParams) => {
   const page = Number(q.get('page') ?? 1), limit = Number(q.get('limit') ?? 10);
   if (!Number.isSafeInteger(page) || page < 1 || page > 100000 || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new Error('Invalid pagination');
   return { page, limit, skip: (page - 1) * limit, take: limit };
 };
-const month = () => new Date().toISOString().slice(0, 7);
-const providerInclude = () => ({ services: { include: { service: true } }, quotas: { where: { month: month() } } });
+const providerInclude = () => ({ services: { include: { service: true } }, quotas: { where: { month: monthKey() } } });
 const detailInclude = { service: true, assignments: { include: { provider: true, notification: true } } } as const;
 function positiveId(value: string | null) {
   if (value === null || value === '') return undefined;

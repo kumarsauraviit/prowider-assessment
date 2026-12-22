@@ -4,9 +4,10 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useState, type FormEvent } from 'react';
 import { ApiError, api } from '@/lib/api';
+import type { AuthUser } from '@/lib/types';
 
 type RegisterResponse = {
-  user: { id: string; name: string; email: string; role: string; createdAt: string };
+  user: AuthUser;
   message: string;
   emailQueued: boolean;
 };

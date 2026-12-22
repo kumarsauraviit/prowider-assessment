@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ApiError, api, formatDate } from '@/lib/api';
+import { ApiError, api, formatDate, statusBadgeClass } from '@/lib/api';
 import type {
   EnquiryListResponse,
   NotificationList,
@@ -56,6 +56,7 @@ type NotificationRetryResponse = {
   sent: number;
   failed: number;
   skipped: number;
+  queued?: number;
   message: string;
 };
 
@@ -608,17 +609,7 @@ export function TestToolsPanel({ testKey, onLock }: { testKey: string; onLock: (
                       {(payment.amount / 100).toFixed(2)} {payment.currency}
                     </td>
                     <td>
-                      <span
-                        className={
-                          payment.status === 'SUCCESS'
-                            ? 'badge good'
-                            : payment.status === 'FAILED'
-                              ? 'badge bad'
-                              : 'badge pending'
-                        }
-                      >
-                        {payment.status}
-                      </span>
+                      <span className={statusBadgeClass(payment.status)}>{payment.status}</span>
                     </td>
                     <td className="id-cell">
                       <div>{payment.razorpayOrderId ?? '—'}</div>
@@ -674,7 +665,7 @@ export function TestToolsPanel({ testKey, onLock }: { testKey: string; onLock: (
                     </span>
                   </td>
                   <td>
-                    <span className={provider.subscriptionStatus === 'ACTIVE' ? 'badge good' : 'badge neutral'}>
+                    <span className={statusBadgeClass(provider.subscriptionStatus)}>
                       {provider.subscriptionStatus ?? 'Unknown'}
                     </span>
                   </td>
@@ -838,17 +829,7 @@ export function TestToolsPanel({ testKey, onLock }: { testKey: string; onLock: (
                   {notifications.items.slice(0, 15).map((item) => (
                     <tr key={item.id}>
                       <td>
-                        <span
-                          className={
-                            item.status === 'SENT'
-                              ? 'badge good'
-                              : item.status === 'FAILED'
-                                ? 'badge bad'
-                                : 'badge pending'
-                          }
-                        >
-                          {item.status}
-                        </span>
+                        <span className={statusBadgeClass(item.status)}>{item.status}</span>
                       </td>
                       <td>{item.attempts}</td>
                       <td>{item.providerName}</td>

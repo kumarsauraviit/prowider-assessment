@@ -1,5 +1,5 @@
 ﻿import crypto from "node:crypto";
-import { createServer } from "node:http";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { Prisma } from "@prisma/client";
 
 import { db } from "./db.js";
@@ -31,6 +31,7 @@ import {
   loginUser,
   registerUser,
   sessionCookie,
+  updateUserProvider,
   type PublicUser,
 } from "./services/auth.js";
 import {
@@ -41,7 +42,7 @@ import {
 import { smtpConfig } from "./services/email-config.js";
 
 async function readJsonBody(
-  req: import("node:http").IncomingMessage,
+  req: IncomingMessage,
   limit: number,
 ): Promise<
   | { ok: true; value: Record<string, unknown> }
@@ -68,6 +69,19 @@ async function readJsonBody(
   }
 }
 
+async function readJsonOrReply(
+  req: IncomingMessage,
+  reply: (status: number, body: unknown) => void,
+  limit: number,
+): Promise<Record<string, unknown> | null> {
+  const body = await readJsonBody(req, limit);
+  if (!body.ok) {
+    reply(body.status, { error: body.error });
+    return null;
+  }
+  return body.value;
+}
+
 const PUBLIC_API_PATHS = new Set([
   "/api/auth/register",
   "/api/auth/login",
@@ -83,10 +97,14 @@ function parseProviderId(raw: unknown): number {
       : NaN;
 }
 
-// Test-tool routes can change quotas and subscriptions. They require a shared key header
-// so ordinary visitors cannot trigger them from the public dashboard.
+function isValidProviderId(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 1 && value <= 2147483647;
+}
+
+// Test-tool routes can change quotas and subscriptions. They require a signed-in
+// account plus the shared key header so ordinary visitors cannot trigger them.
 function authorizeTestTools(
-  req: import("node:http").IncomingMessage,
+  req: IncomingMessage,
   reply: (status: number, body: unknown) => void,
 ): boolean {
   const configured = process.env.TEST_TOOLS_KEY;
@@ -111,10 +129,7 @@ function authorizeTestTools(
   return true;
 }
 
-async function handler(
-  req: import("node:http").IncomingMessage,
-  res: import("node:http").ServerResponse,
-) {
+async function handler(req: IncomingMessage, res: ServerResponse) {
   const reply = (status: number, body: unknown) => {
     res.writeHead(status, { "Content-Type": "application/json" });
     res.end(JSON.stringify(body));
@@ -127,16 +142,13 @@ async function handler(
 
   // Basic authentication: email/password accounts with database-backed sessions.
   if (req.method === "POST" && url.pathname === "/api/auth/register") {
-    const body = await readJsonBody(req, 4096);
-    if (!body.ok) {
-      reply(body.status, { error: body.error });
-      return;
-    }
+    const body = await readJsonOrReply(req, reply, 4096);
+    if (!body) return;
     try {
       const user = await registerUser({
-        name: body.value.name,
-        email: body.value.email,
-        password: body.value.password,
+        name: body.name,
+        email: body.email,
+        password: body.password,
       });
       const session = await createSession(user.id);
       res.setHeader("Set-Cookie", sessionCookie(session.token));
@@ -172,15 +184,12 @@ async function handler(
   }
 
   if (req.method === "POST" && url.pathname === "/api/auth/login") {
-    const body = await readJsonBody(req, 4096);
-    if (!body.ok) {
-      reply(body.status, { error: body.error });
-      return;
-    }
+    const body = await readJsonOrReply(req, reply, 4096);
+    if (!body) return;
     try {
       const user = await loginUser({
-        email: body.value.email,
-        password: body.value.password,
+        email: body.email,
+        password: body.password,
       });
       const session = await createSession(user.id);
       res.setHeader("Set-Cookie", sessionCookie(session.token));
@@ -255,12 +264,11 @@ async function handler(
 
   if (req.method === "GET" && url.pathname === "/api/account/emails") {
     try {
-      const user = await getSessionUser(req);
-      if (!user) {
+      if (!currentUser) {
         reply(401, { error: "Not authenticated." });
         return;
       }
-      reply(200, { items: await listUserEmails(user.id) });
+      reply(200, { items: await listUserEmails(currentUser.id) });
     } catch (error) {
       console.error("Account email history failed", error instanceof Error ? error.name : "unknown");
       reply(503, { error: "Unable to load email history." });
@@ -271,7 +279,7 @@ async function handler(
   const retryEmail = url.pathname.match(/^\/api\/account\/emails\/([A-Za-z0-9]+)\/retry$/);
   if (req.method === "POST" && retryEmail) {
     try {
-      const user = await getSessionUser(req);
+      const user = currentUser;
       if (!user) {
         reply(401, { error: "Not authenticated." });
         return;
@@ -312,59 +320,18 @@ async function handler(
 
   if (req.method === "PATCH" && url.pathname === "/api/account/provider") {
     try {
-      const user = await getSessionUser(req);
+      const user = currentUser;
       if (!user) {
         reply(401, { error: "Not authenticated." });
         return;
       }
-      const body = await readJsonBody(req, 1024);
-      if (!body.ok) {
-        reply(body.status, { error: body.error });
-        return;
-      }
-      const raw = body.value.providerId;
-      let providerId: number | null;
-      if (raw === null || raw === "" || raw === undefined) {
-        providerId = null;
-      } else {
-        providerId = Number(raw);
-        if (!Number.isSafeInteger(providerId) || providerId < 1 || providerId > 2147483647) {
-          reply(400, { error: "providerId must be a provider number or null." });
-          return;
-        }
-      }
-      if (providerId !== null) {
-        const provider = await db.provider.findUnique({
-          where: { id: providerId },
-          select: { id: true },
-        });
-        if (!provider) {
-          reply(404, { error: "Provider not found." });
-          return;
-        }
-      }
-      const updated = await db.user.update({
-        where: { id: user.id },
-        data: { providerId },
-        select: {
-          id: true,
-          name: true,
-          email: true,
-          role: true,
-          providerId: true,
-          createdAt: true,
-        },
-      });
-      reply(200, {
-        user: { ...updated, createdAt: updated.createdAt.toISOString() },
-        message:
-          providerId === null
-            ? "Provider association removed."
-            : `Linked to Provider ${providerId}. Provider lead emails will be sent to ${updated.email}.`,
-      });
+      const body = await readJsonOrReply(req, reply, 1024);
+      if (!body) return;
+      const result = await updateUserProvider(user.id, body.providerId);
+      reply(200, result);
     } catch (error) {
-      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
-        reply(409, { error: "This provider is already linked to another account." });
+      if (error instanceof AuthError) {
+        reply(error.status, { error: error.message, code: error.code });
         return;
       }
       console.error("Provider association update failed", error instanceof Error ? error.name : "unknown");
@@ -375,7 +342,7 @@ async function handler(
 
   if (req.method === "POST" && url.pathname === "/api/account/test-email") {
     try {
-      const user = await getSessionUser(req);
+      const user = currentUser;
       if (!user) {
         reply(401, { error: "Not authenticated." });
         return;
@@ -491,17 +458,12 @@ async function handler(
     req.method === "POST" &&
     url.pathname === "/api/test-tools/payments/simulate"
   ) {
-    const body = await readJsonBody(req, 4096);
-    if (!body.ok) {
-      reply(body.status, { error: body.error });
-      return;
-    }
-    const providerId = parseProviderId(body.value.providerId);
-    const outcome = body.value.outcome;
+    const body = await readJsonOrReply(req, reply, 4096);
+    if (!body) return;
+    const providerId = parseProviderId(body.providerId);
+    const outcome = body.outcome;
     if (
-      !Number.isSafeInteger(providerId) ||
-      providerId < 1 ||
-      providerId > 2147483647 ||
+      !isValidProviderId(providerId) ||
       !["success", "failed", "invalid-signature"].includes(String(outcome))
     ) {
       reply(400, {
@@ -530,21 +492,14 @@ async function handler(
     req.method === "POST" &&
     url.pathname === "/api/test-tools/payments/duplicate"
   ) {
-    const body = await readJsonBody(req, 4096);
-    if (!body.ok) {
-      reply(body.status, { error: body.error });
-      return;
-    }
-    const providerId = parseProviderId(body.value.providerId);
+    const body = await readJsonOrReply(req, reply, 4096);
+    if (!body) return;
+    const providerId = parseProviderId(body.providerId);
     const paymentRecordId =
-      typeof body.value.paymentId === "string" && body.value.paymentId.trim()
-        ? body.value.paymentId.trim()
+      typeof body.paymentId === "string" && body.paymentId.trim()
+        ? body.paymentId.trim()
         : undefined;
-    if (
-      !Number.isSafeInteger(providerId) ||
-      providerId < 1 ||
-      providerId > 2147483647
-    ) {
+    if (!isValidProviderId(providerId)) {
       reply(400, { error: "Provide a valid providerId." });
       return;
     }
@@ -577,11 +532,7 @@ async function handler(
   );
   if (req.method === "POST" && reset) {
     const providerId = Number(reset[1]);
-    if (
-      !Number.isSafeInteger(providerId) ||
-      providerId < 1 ||
-      providerId > 2147483647
-    ) {
+    if (!isValidProviderId(providerId)) {
       reply(400, { error: "Invalid provider ID." });
       return;
     }
@@ -621,12 +572,8 @@ async function handler(
 
 
   if (req.method === "POST" && url.pathname === "/api/payment/verify") {
-    const body = await readJsonBody(req, 4096);
-    if (!body.ok) {
-      reply(body.status, { error: body.error });
-      return;
-    }
-    const input = body.value;
+    const input = await readJsonOrReply(req, reply, 4096);
+    if (!input) return;
     const providerId = parseProviderId(input.providerId);
     const orderId =
       typeof input.razorpay_order_id === "string" ? input.razorpay_order_id.trim() : "";
@@ -635,14 +582,7 @@ async function handler(
     const signature =
       typeof input.razorpay_signature === "string" ? input.razorpay_signature.trim() : "";
 
-    if (
-      !Number.isSafeInteger(providerId) ||
-      providerId < 1 ||
-      providerId > 2147483647 ||
-      !orderId ||
-      !paymentId ||
-      !signature
-    ) {
+    if (!isValidProviderId(providerId) || !orderId || !paymentId || !signature) {
       reply(400, {
         error:
           "Provide providerId, razorpay_order_id, razorpay_payment_id and razorpay_signature.",
@@ -692,13 +632,10 @@ async function handler(
     req.method === "POST" &&
     ["/api/subscribe", "/api/payment/create-order"].includes(url.pathname)
   ) {
-    const body = await readJsonBody(req, 1024);
-    if (!body.ok) {
-      reply(body.status, { error: body.error });
-      return;
-    }
-    const id = parseProviderId(body.value.providerId);
-    if (!Number.isSafeInteger(id) || id < 1 || id > 2147483647) {
+    const body = await readJsonOrReply(req, reply, 1024);
+    if (!body) return;
+    const id = parseProviderId(body.providerId);
+    if (!isValidProviderId(id)) {
       reply(400, { error: "Invalid provider ID." });
       return;
     }
@@ -748,26 +685,9 @@ async function handler(
     reply(404, { error: "Not found" });
     return;
   }
-  let body: Record<string, unknown>;
-  try {
-    const chunks: Buffer[] = [];
-    let size = 0;
-    for await (const chunk of req) {
-      const buffer = Buffer.from(chunk);
-      size += buffer.length;
-      if (size > 32768) {
-        reply(413, { error: "Request too large" });
-        return;
-      }
-      chunks.push(buffer);
-    }
-    body = JSON.parse(Buffer.concat(chunks).toString());
-    if (!body || typeof body !== "object") throw new Error();
-  } catch {
-    reply(400, { error: "Invalid JSON" });
-    return;
-  }
-  const { customer, mobile, city, description, serviceId } = body;
+  const parsed = await readJsonOrReply(req, reply, 32768);
+  if (!parsed) return;
+  const { customer, mobile, city, description, serviceId } = parsed;
   if (
     typeof customer !== "string" ||
     !customer.trim() ||

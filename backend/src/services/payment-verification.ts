@@ -1,28 +1,21 @@
 import crypto from "node:crypto";
 import Razorpay from "razorpay";
 import { db } from "../db.js";
-import { monthKey } from "./allocation.js";
 import { applyPaymentResult } from "./payment-results.js";
+import { providerQuotaSnapshot } from "./provider-quota.js";
 
 const ORDER_ID = /^order_[A-Za-z0-9]+$/;
 const PAYMENT_ID = /^pay_[A-Za-z0-9]+$/;
 const SIGNATURE = /^[a-f0-9]{64}$/i;
 
-export type VerifyPaymentInput = {
+type VerifyPaymentInput = {
   providerId: number;
   orderId: string;
   paymentId: string;
   signature: string;
 };
 
-type ProviderSnapshot = {
-  subscriptionStatus: string;
-  monthlyLimit: number;
-  used: number;
-  remaining: number;
-};
-
-export type VerifyPaymentResult =
+type VerifyPaymentResult =
   | {
       ok: true;
       status: 200;
@@ -64,23 +57,6 @@ export function verifyCheckoutSignature(
   const received = Buffer.from(signature, "hex");
 
   return received.length === expected.length && crypto.timingSafeEqual(expected, received);
-}
-
-async function providerSnapshot(providerId: number): Promise<ProviderSnapshot | null> {
-  const month = monthKey();
-  const provider = await db.provider.findUnique({
-    where: { id: providerId },
-    include: { quotas: { where: { month } } },
-  });
-  if (!provider) return null;
-
-  const used = provider.quotas[0]?.used ?? 0;
-  return {
-    subscriptionStatus: provider.subscriptionStatus,
-    monthlyLimit: provider.monthlyLimit,
-    used,
-    remaining: Math.max(0, provider.monthlyLimit - used),
-  };
 }
 
 function gatewayErrorMessage(error: unknown) {
@@ -270,7 +246,7 @@ export async function verifyCheckoutPayment(
     }
   }
 
-  const snapshot = await providerSnapshot(payment.providerId);
+  const snapshot = await providerQuotaSnapshot(payment.providerId);
   if (!snapshot) {
     return { ok: false, status: 404, error: "Provider not found.", code: "NOT_FOUND" };
   }
