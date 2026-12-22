@@ -224,7 +224,7 @@ The Next.js server proxies `/api/*` to `BACKEND_URL` (default `http://127.0.0.1:
 | `REDIS_URL` | Yes for BullMQ | Redis connection used by the email queue and worker, e.g. `redis://127.0.0.1:6379`. Without it, user emails stay `PENDING` and provider notifications use the direct polling fallback |
 | `SMTP_USER`, `SMTP_PASS` | Yes for email | SMTP account used by welcome/test emails and provider notifications. For Gmail use a 16-character App Password |
 | `SMTP_HOST`, `SMTP_PORT`, `NOTIFICATION_FROM` | Optional | Defaults: `smtp.gmail.com`, `587`, `SMTP_USER` |
-| `PROVIDER_EMAILS` | Optional | Static fallback JSON providerId → email mapping (e.g. `{"1":"provider1@example.com"}`). Registered users linked to a provider on `/account` take priority and receive provider lead emails at their registered email. Leave empty to use registered provider users only |
+| `PROVIDER_EMAILS` | Optional | Static fallback JSON providerId → email mapping (e.g. `{"1":"provider1@example.com"}`). Priority: linked provider user on `/account` → this mapping → registered email of the user who submitted the enquiry |
 | `EMAIL_RELAY_URL`, `EMAIL_RELAY_KEY` | Optional | When both are set, the BullMQ worker posts mail to this HTTPS relay instead of opening SMTP connections (used on Railway Free, where outbound SMTP is blocked) |
 | `APP_URL` | Optional | Public frontend origin used in account email links, e.g. `https://prowider-frontend.vercel.app` |
 | `SESSION_TTL_DAYS` | Optional | Login session lifetime in days (default `7`, maximum `90`) |
@@ -525,13 +525,16 @@ when `RUN_WORKERS=true`) polls pending/failed notifications every 60 seconds:
    60-second poller cannot claim it again and send a duplicate email; only the final failed attempt marks
    it `FAILED` (and clears `queuedAt`). Missing provider addresses (`PROVIDER_EMAILS`) and SMTP errors are
    recorded the same way.
-3. Provider notification recipient resolution: the worker first looks for a **registered user linked to
-   the assignment's provider** (`User.providerId == providerId`) and sends to that user's registered
-   email. If nobody is linked, it falls back to `PROVIDER_EMAILS[providerId]` (optional static JSON). If
-   neither exists, the notification is marked `FAILED` with `attempts = 5` and a clear message without
-   wasting retries; after linking an account to that provider, **Retry failed notifications** in
-   `/test-tools` requeues it and delivery succeeds. This is why provider emails no longer all go to a
-   single hard-coded owner address.
+3. Provider notification recipient resolution (in priority order):
+   1. the **registered user linked to the assignment's provider** (`User.providerId == providerId`),
+   2. `PROVIDER_EMAILS[providerId]` (optional static JSON fallback),
+   3. the **registered email of the user who submitted the enquiry** (`Enquiry.userId → User.email`).
+   The submitter fallback means a provider notification still reaches a real registered inbox when no
+   provider-specific account is linked, and requeueing previously failed notifications delivers them to
+   the submitter's email instead of failing again. Only legacy enquiries with no submitter account and
+   no provider/fallback mapping are marked `FAILED` (`attempts = 5`) without wasting retries; after
+   linking a provider account or configuring `PROVIDER_EMAILS`, **Retry failed notifications** in
+   `/test-tools` requeues them.
 4. Failed notifications (after all retries) can be requeued from `/test-tools` or via
    `POST /api/test-tools/notifications/retry`; retrying resets only delivery fields (`FAILED` → `PENDING`,
    `attempts = 0`, `lastError = null`) and never creates assignments, modifies quotas or duplicates leads.

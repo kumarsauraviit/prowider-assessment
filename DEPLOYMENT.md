@@ -128,7 +128,7 @@ If the push is rejected because the OAuth token lacks the `workflow` scope, eith
    | `APP_URL` | Vercel URL, e.g. `https://prowider-frontend.vercel.app` |
    | `SESSION_TTL_DAYS` | `7` (optional) |
    | `AUTH_SECRET` | New random secret (e.g. 64 hex chars) used to sign Socket.IO realtime tokens |
-   | `PROVIDER_EMAILS` | Optional static fallback JSON mapping e.g. `{"1":"provider1@example.com"}`. Registered users linked to providers on `/account` take priority; leave unset to use registered provider users only |
+   | `PROVIDER_EMAILS` | Optional static fallback JSON mapping e.g. `{"1":"provider1@example.com"}`. Priority: linked provider user on `/account` → this mapping → registered email of the enquiry submitter |
 
    Generate secrets in PowerShell:
 
@@ -191,11 +191,11 @@ Vercel relay below. Do not leave `SMTP_PASS` in a committed file; keep it in Rai
 environment variables only.
 
 **Email recipients:** welcome, test and enquiry-confirmation emails go to the account's own registered
-email address. Provider lead notifications go to the registered email of the user linked to that
-provider on `/account` → **Provider lead email**. `PROVIDER_EMAILS` is only an optional static fallback;
-leave it unset unless you want specific providers delivered to fixed addresses. Providers without a
-linked user (and no fallback) are recorded as failed with a clear message; after linking a user to that
-provider, use **Retry failed notifications** in `/test-tools` to requeue them.
+email address. Provider lead notifications resolve recipients in this order: (1) registered user linked
+to that provider on `/account` → **Provider lead email**, (2) optional static `PROVIDER_EMAILS` fallback,
+(3) registered email of the user who submitted the enquiry. Because of step 3, requeueing failed
+notifications from `/test-tools` delivers to the submitter's inbox even when no provider account is
+linked. Only legacy enquiries without a submitter account and no provider/fallback mapping remain failed.
 
 ### 4. Deploy the frontend on Vercel
 
@@ -528,14 +528,14 @@ Option A (Railway) instead; the application configuration is identical.
   `redis://default:<REDISPASSWORD>@<proxy-domain>:<proxy-port>`. Also confirm `RUN_WORKERS=true`.
 - **No email on a new query / mail going to the wrong address:** every query queues an
   `enquiry-received` confirmation to the **registered email of the user who submitted it** (visible in
-  `/account` → Email delivery history). Provider lead emails go to the registered email of the user
-  linked to that provider on `/account` → **Provider lead email**; accounts not linked to a provider do
-  not receive provider lead mail. `PROVIDER_EMAILS` is only an optional static fallback and should be
-  left empty in normal use. If a provider has no linked user/fallback, its notification is marked
-  `FAILED` with `No registered user or PROVIDER_EMAILS address is linked to Provider N`; link an account
-  to that provider, then click **Retry failed notifications** in `/test-tools` (or call
-  `POST /api/test-tools/notifications/retry`) to deliver it. A new enquiry kicks the BullMQ queue
-  immediately after commit; the 60-second poller is only a safety net.
+  `/account` → Email delivery history). Provider lead emails resolve to: (1) the registered user linked
+  to that provider on `/account` → **Provider lead email**, (2) `PROVIDER_EMAILS` static fallback if
+  configured, (3) the registered email of the user who submitted the enquiry. Click **Retry failed
+  notifications** in `/test-tools` (or call `POST /api/test-tools/notifications/retry`) to reset
+  `FAILED` notifications and requeue them; with the submitter fallback they deliver to the submitter's
+  registered inbox. Only legacy enquiries without a submitter account and no provider/fallback mapping
+  remain failed. A new enquiry kicks the BullMQ queue immediately after commit; the 60-second poller is
+  only a safety net.
 - **Want to test retry after a delivery failure?** Failures stay `QUEUED` during BullMQ's automatic
   retries (5 attempts, exponential backoff) and become `FAILED` only after the last attempt. Click
   **Retry failed notifications** in `/test-tools` or call

@@ -81,7 +81,7 @@ async function processNotificationJobsDirect(
             where: { id: job.id },
             include: {
               assignment: {
-                include: { enquiry: { include: { service: true } } },
+                include: { enquiry: { include: { service: true, user: { select: { email: true } } } } },
               },
             },
           });
@@ -95,7 +95,11 @@ async function processNotificationJobsDirect(
           const { assignment } = current;
           const enquiry = assignment.enquiry;
           try {
-            const to = await resolveProviderRecipient(assignment.providerId, tx);
+            const to = await resolveProviderRecipient(
+              assignment.providerId,
+              enquiry.user?.email,
+              tx,
+            );
             if (!to) throw new Error('Provider email not configured');
             await deliverMail(config, {
               to,

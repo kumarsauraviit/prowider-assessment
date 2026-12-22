@@ -86,9 +86,11 @@ export async function enqueueEmailLog(logId: string): Promise<boolean> {
     const existing = await withTimeout(queue.getJob(jobId), 4_000);
     if (existing) {
       const state = await withTimeout(existing.getState(), 4_000);
-      if (state === "failed") {
+      if (state === "failed" || state === "completed") {
+        // A retry must be able to create a fresh job even if an old finished job
+        // with this stable job ID still exists in Redis.
         await withTimeout(existing.remove(), 4_000);
-      } else if (state !== "unknown" && state !== "completed") {
+      } else if (state !== "unknown") {
         await db.emailLog.updateMany({
           where: { id: logId, status: "PENDING" },
           data: { status: "QUEUED" },
@@ -369,7 +371,7 @@ async function deliverProviderNotification(
     include: {
       assignment: {
         include: {
-          enquiry: { include: { service: true } },
+          enquiry: { include: { service: true, user: { select: { email: true } } } },
         },
       },
     },
@@ -407,18 +409,21 @@ async function deliverProviderNotification(
 
   const { assignment } = current;
   const enquiry = assignment.enquiry;
-  // Recipient priority: the registered user linked to this provider, then the
-  // optional PROVIDER_EMAILS environment fallback.
-  const to = await resolveProviderRecipient(assignment.providerId);
+  // Recipient priority: registered provider user, PROVIDER_EMAILS fallback, then
+  // the registered email of the user who submitted the enquiry.
+  const to = await resolveProviderRecipient(
+    assignment.providerId,
+    enquiry.user?.email,
+  );
   if (!to) {
-    // No recipient exists yet. This is not a transient delivery failure, so do not
-    // waste five BullMQ retries; record it as failed until the provider mapping exists.
+    // No recipient exists (only possible for legacy enquiries without a submitter
+    // account and no provider mapping). Not transient, so do not waste retries.
     await db.notification.update({
       where: { id: current.id },
       data: {
         status: "FAILED",
         attempts: 5,
-        lastError: `No registered user or PROVIDER_EMAILS address is linked to Provider ${assignment.providerId}`,
+        lastError: `No recipient email is available for Provider ${assignment.providerId} (no linked user, PROVIDER_EMAILS fallback or submitter email)`,
         queuedAt: null,
       },
     });
