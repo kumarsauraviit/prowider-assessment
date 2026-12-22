@@ -19,5 +19,5 @@ ENV HOST=0.0.0.0
 ENV PORT=5000
 EXPOSE 5000
 
-# Apply migrations when the API container starts. Seeding is handled by docker-compose.
-CMD ["sh", "-c", "npx prisma migrate deploy && node node_modules/tsx/dist/cli.mjs src/index.ts"]
+# Apply migrations and seed idempotently when the container starts.
+CMD ["sh", "-c", "npx prisma migrate deploy && node node_modules/tsx/dist/cli.mjs prisma/seed.ts && node node_modules/tsx/dist/cli.mjs src/index.ts"]

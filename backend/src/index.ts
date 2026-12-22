@@ -537,3 +537,14 @@ const host = process.env.HOST ?? "127.0.0.1";
 server.listen(Number(process.env.PORT ?? 5000), host, () =>
   console.log(`Enquiry API listening on http://${host}:${process.env.PORT ?? 5000}`),
 );
+// Single-service hosts (for example Render's free web service) cannot run separate
+// worker services. RUN_WORKERS=true runs the same loops inside the API process.
+if (process.env.RUN_WORKERS === "true") {
+  void import("./workers/loops.js").then(
+    ({ startAllocationLoop, startNotificationLoop }) => {
+      startAllocationLoop();
+      startNotificationLoop();
+      console.log("Background workers started in API process");
+    },
+  );
+}

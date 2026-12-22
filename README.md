@@ -93,7 +93,8 @@ lead generation, payments, retries and quotas.
 │  └─ env.production.example    # Production environment template
 ├─ docker-compose.yml           # Local full stack: Postgres + API + workers + Next.js
 ├─ docker-compose.prod.yml      # Production stack with Caddy + automatic HTTPS
-├─ DEPLOYMENT.md                # VPS deployment, TLS, backups, smoke tests
+├─ render.yaml                  # Render free-tier backend Blueprint
+├─ DEPLOYMENT.md                # Free-tier and VPS deployment, TLS, backups, smoke tests
 ├─ .github/workflows/ci.yml     # Backend integration tests + frontend build
 └─ README.md
 ```
@@ -176,6 +177,7 @@ The Next.js server proxies `/api/*` to `BACKEND_URL` (default `http://127.0.0.1:
 | `SMTP_USER`, `SMTP_PASS`, `PROVIDER_EMAILS` | Optional | SMTP delivery for provider notifications. `PROVIDER_EMAILS` is a JSON object such as `{"1":"provider1@example.com"}` |
 | `SMTP_HOST`, `SMTP_PORT`, `NOTIFICATION_FROM` | Optional | Defaults: `smtp.gmail.com`, `587`, `SMTP_USER` |
 | `HOST`, `PORT` | Optional | API bind host/port. Defaults: `127.0.0.1`, `5000` |
+| `RUN_WORKERS` | Optional | Set to `true` to run the allocation and notification loops inside the API process (used by `render.yaml`); keep unset/false when running separate workers |
 
 **`frontend/.env` (or process environment)**
 
@@ -447,9 +449,21 @@ tests, viewing quotas/pending allocations/notifications, and retrying failed job
 creation (`POST /api/payment/create-order`) and Checkout verification (`POST /api/payment/verify`) were
 also exercised against Razorpay TEST mode; automated tests do not depend on a real Razorpay payment.
 
+## Free-tier managed deployment (Vercel + Render + Neon)
+
+A no-server, no-credit-card deployment is supported:
+
+- **Frontend** on Vercel (root directory `frontend`)
+- **Backend + Socket.IO + in-process workers** on a Render free Docker web service, defined by
+  [`render.yaml`](render.yaml) with `RUN_WORKERS=true`
+- **PostgreSQL** on Neon free (direct, non-pooled connection string)
+
+Step-by-step account setup, environment variables, uptime pinging and verification are in
+[`DEPLOYMENT.md`](DEPLOYMENT.md#option-a--free-tier-managed-deployment-vercel--render--neon).
+
 ## Production single-host deployment
 
-For a public HTTPS deployment, use `docker-compose.prod.yml` with Caddy:
+For a public HTTPS deployment on a VPS, use `docker-compose.prod.yml` with Caddy:
 
 ```powershell
 Copy-Item deploy/env.production.example deploy/env.production

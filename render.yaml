@@ -1,0 +1,31 @@
+# Render Blueprint for the Prowider backend on the free web service plan.
+# Database: Neon PostgreSQL (free). Frontend: Vercel (see DEPLOYMENT.md).
+#
+# When Render creates this service it prompts for every `sync: false` variable.
+# Paste the values from your notes; do not commit real secrets here.
+services:
+  - type: web
+    name: prowider-backend
+    runtime: docker
+    plan: free
+    region: singapore
+    branch: main
+    dockerContext: ./backend
+    dockerfilePath: ./backend/Dockerfile
+    healthCheckPath: /health
+    autoDeployTrigger: commit
+    envVars:
+      - key: HOST
+        value: 0.0.0.0
+      - key: RUN_WORKERS
+        value: "true"
+      - key: DATABASE_URL
+        sync: false
+      - key: RAZORPAY_KEY_ID
+        sync: false
+      - key: RAZORPAY_KEY_SECRET
+        sync: false
+      - key: TEST_TOOLS_KEY
+        sync: false
+      - key: TEST_PAYMENT_SECRET
+        sync: false

@@ -1,25 +1,186 @@
 # Deployment guide
 
-This project deploys as one Docker Compose stack:
+This project supports two deployment paths:
 
-- PostgreSQL 17
-- Node.js API + Socket.IO
-- Allocation worker
-- Notification worker
-- Next.js frontend
-- Caddy reverse proxy with automatic HTTPS
+- **Option A — Free-tier managed deployment (recommended for this assignment):** Vercel (Next.js
+  frontend) + Render (backend, Socket.IO and in-process workers) + Neon (PostgreSQL). No server or
+  credit card required.
+- **Option B — Single VPS:** Docker Compose + Caddy with automatic HTTPS.
 
-Caddy serves the frontend and routes `/socket.io/*` directly to the backend, so REST calls and
-real-time updates use one public origin.
+## Option A — Free-tier managed deployment (Vercel + Render + Neon)
 
-## Recommended target
+### Architecture
 
-A single Linux VPS is the simplest reliable target for this stack because it keeps the API, both
+| Piece | Platform | Notes |
+| --- | --- | --- |
+| Frontend | Vercel Hobby | Next.js app from `frontend/`. Proxies `/api/*` server-side to Render |
+| Backend | Render Free Web Service | Docker image from `backend/Dockerfile`; API + Socket.IO; `RUN_WORKERS=true` runs both worker loops inside the API process |
+| Database | Neon Free | PostgreSQL with no time limit, 1 GB storage, scale-to-zero after 5 minutes |
+
+Render free web services support inbound WebSockets. They spin down after 15 minutes without HTTP
+or WebSocket traffic and take about one minute to wake up. A free uptime pinger on `/health` every
+5–10 minutes keeps the demo responsive (see step 5).
+
+### Accounts you need
+
+All of these can be created with a GitHub account and do not require a credit card:
+
+1. GitHub (repository hosting + sign-in for the platforms below)
+2. [Neon](https://console.neon.tech) (PostgreSQL)
+3. [Render](https://dashboard.render.com) (backend)
+4. [Vercel](https://vercel.com) (frontend)
+
+### 1. Push the repository to GitHub
+
+The workspace is already a Git repository with a `main` branch. Create an empty GitHub repository
+(for example `prowider-assessment`) and push it:
+
+```powershell
+git remote add origin https://github.com/<owner>/<repo>.git
+git push -u origin main
+```
+
+With GitHub CLI installed and logged in:
+
+```powershell
+gh repo create <owner>/<repo> --public --source . --remote origin --push
+```
+
+### 2. Create the Neon database
+
+1. Sign in at <https://console.neon.tech> with GitHub.
+2. Create a project named `prowider` (PostgreSQL 17, region closest to you, for example Singapore).
+3. Click **Connect** and turn **Connection pooling** **off** so you copy the **direct** connection
+   string, for example:
+
+   ```text
+   postgresql://neondb_owner:<password>@ep-xxxx.ap-southeast-1.aws.neon.tech/neondb?sslmode=require
+   ```
+
+   Use the direct connection, not the `-pooler` host: the API uses PostgreSQL `LISTEN`/`NOTIFY` for
+   real-time events and runs Prisma migrations at startup. Both need a session connection. Remove
+   `channel_binding=require` if Neon adds it and Prisma reports a URL error.
+4. Keep this string for Render's `DATABASE_URL`. No manual migration or seed is needed; the
+   container runs `prisma migrate deploy` and the idempotent seed before starting the API.
+
+### 3. Deploy the backend on Render
+
+The root `render.yaml` blueprint defines the single free web service with Docker, health check
+`/health`, `RUN_WORKERS=true` and the required environment variables.
+
+1. Sign in at <https://dashboard.render.com> with GitHub.
+2. Click **New + → Blueprint**, choose the repository, and apply the detected `render.yaml`.
+3. Render prompts for the `sync: false` variables. Provide:
+
+   | Variable | Value |
+   | --- | --- |
+   | `DATABASE_URL` | Neon direct connection string from step 2 |
+   | `RAZORPAY_KEY_ID` | Razorpay TEST key ID (from `backend/.env`, starts with `rzp_test_`) |
+   | `RAZORPAY_KEY_SECRET` | Matching Razorpay TEST key secret |
+   | `TEST_TOOLS_KEY` | New random secret, e.g. 64 hex chars |
+   | `TEST_PAYMENT_SECRET` | Different new random secret |
+
+   Generate secrets in PowerShell:
+
+   ```powershell
+   -join ((1..32) | ForEach-Object { '{0:x2}' -f (Get-Random -Maximum 256) })
+   ```
+
+   Render supplies `PORT` automatically and the container binds `HOST=0.0.0.0`.
+4. Wait for the build and deploy to finish (the first Docker build takes a few minutes). Render shows
+   the service URL, for example `https://prowider-backend.onrender.com`.
+5. Verify:
+
+   ```powershell
+   curl.exe https://prowider-backend.onrender.com/health
+   curl.exe https://prowider-backend.onrender.com/api/dashboard/stats
+   ```
+
+   `/health` must return `{"status":"ok"}`. The stats call should return the seeded empty dashboard
+   (`{"total":0,"registered":0,"pending":0,"thisMonth":0}`).
+
+**Optional:** Render's free service spins down after 15 minutes of inactivity. To avoid the
+approximately one-minute cold start (which can make the first Vercel API proxy request time out),
+create a free monitor at <https://uptimerobot.com> or <https://cron-job.org> that sends an HTTP GET
+to `https://<render-service>/health` every 5–10 minutes. Render gives 750 free instance hours per
+workspace per month, which covers one service running continuously (a month has at most 744 hours).
+
+Optional SMTP delivery can be added later in Render → service → **Environment** with `SMTP_USER`,
+`SMTP_PASS`, `SMTP_HOST`, `SMTP_PORT`, `NOTIFICATION_FROM` and `PROVIDER_EMAILS` (JSON such as
+`{"1":"provider1@example.com"}`). Without SMTP, notification jobs stay retryable from `/test-tools`.
+
+### 4. Deploy the frontend on Vercel
+
+Dashboard method:
+
+1. Sign in at <https://vercel.com> with GitHub and click **Add New → Project**.
+2. Import the repository, set **Root Directory** to `frontend`, and keep the **Next.js** framework
+   preset.
+3. Add these environment variables (Production, Preview and Development):
+
+   | Variable | Value |
+   | --- | --- |
+   | `BACKEND_URL` | Render service URL, e.g. `https://prowider-backend.onrender.com` (server-to-server proxy) |
+   | `SOCKET_URL` | Same Render service URL (browser Socket.IO connection) |
+
+4. Click **Deploy**. Vercel gives a URL such as `https://prowider-frontend.vercel.app`.
+
+CLI method (after running `vercel login`):
+
+```powershell
+cd frontend
+vercel link --yes --project prowider-frontend
+vercel env add BACKEND_URL production
+vercel env add SOCKET_URL production
+vercel --prod
+```
+
+### 5. Verify the public deployment
+
+Replace `<FRONTEND>` with the Vercel URL and `<TEST_TOOLS_KEY>` with the Render secret:
+
+```powershell
+curl.exe https://<FRONTEND>/api/dashboard/stats
+curl.exe https://<FRONTEND>/config
+curl.exe -H "x-test-tools-key: <TEST_TOOLS_KEY>" https://<FRONTEND>/api/test-tools/notifications
+```
+
+`/config` must return `{"socketUrl":"https://<render-service>"}`. The test-tools request must return
+`200` with the key and `401` without it.
+
+Then in a browser:
+
+1. `/request-service` — submit a lead and confirm it appears on `/dashboard` without refreshing.
+2. `/dashboard` — confirm 8 providers, quota counters and lead search/filter/pagination.
+3. `/test-tools` — unlock with `TEST_TOOLS_KEY`, generate 10 leads, run a payment simulation and a
+   duplicate callback, and retry notifications.
+4. `/dashboard` — click **Subscribe / Renew** on a provider and complete a Razorpay TEST payment.
+
+### Free-tier limitations
+
+- **Render Free:** 512 MB RAM, 0.1 CPU, one instance, 750 instance hours per workspace per month,
+  spin-down after 15 minutes of no traffic. Local filesystem changes are ephemeral; all state is in
+  Neon. Because one service is used, `RUN_WORKERS=true` runs both workers in the API process. Do not
+  scale to multiple instances with `RUN_WORKERS=true`; use separate workers instead.
+- **Neon Free:** 1 GB storage, 100 compute hours per project per month, scale-to-zero after 5
+  minutes. The first database query after idling may take a moment.
+- **Vercel Hobby:** intended for personal, non-commercial projects; max function duration limits
+  mean the Render service should be kept awake for a smooth demo.
+
+### Updates
+
+Pushing to `main` automatically redeploys Render (Blueprint `autoDeployTrigger: commit`) and Vercel
+(if Git integration is connected). If you deployed with the Vercel CLI, run `vercel --prod` again
+from `frontend/`.
+
+## Option B — Single VPS with Docker Compose + Caddy
+
+### When to use a VPS
+
+A single Linux VPS is the simplest always-on target for this stack because it keeps the API, both
 workers, PostgreSQL and WebSockets on one private network. A small instance (2 vCPU, 2 GB RAM,
-20 GB disk) is enough for the assessment demo.
-
-Good options: Hetzner CX22, DigitalOcean Basic 2 GB, Linode 2 GB, AWS Lightsail 2 GB, or any
-Ubuntu 24.04 server.
+20 GB disk) is enough for the assessment demo. Good options: Hetzner CX22, DigitalOcean Basic 2 GB,
+Linode 2 GB, AWS Lightsail 2 GB, or any Ubuntu 24.04 server.
 
 You need:
 
@@ -32,7 +193,7 @@ You need:
 5. Razorpay TEST mode keys, plus two new random values for `TEST_TOOLS_KEY` and
    `TEST_PAYMENT_SECRET`.
 
-## 1. Prepare the server
+### 1. Prepare the server
 
 ```bash
 sudo apt-get update
@@ -58,7 +219,7 @@ sudo ufw --force enable
 
 On cloud providers, also allow `80/tcp` and `443/tcp` in the provider firewall/security group.
 
-## 2. Get the code onto the server
+### 2. Get the code onto the server
 
 After the repository is pushed:
 
@@ -77,7 +238,7 @@ scp prowider.tar.gz <user>@<server-ip>:~
 
 Then on the server: `tar -xzf prowider.tar.gz && cd Prowider`.
 
-## 3. Configure production environment
+### 3. Configure production environment
 
 ```bash
 cp deploy/env.production.example deploy/env.production
@@ -92,13 +253,7 @@ Set:
 - `TEST_TOOLS_KEY`, `TEST_PAYMENT_SECRET` — two different long random values
 - SMTP values only if you want real provider emails
 
-Generate secrets on Linux:
-
-```bash
-openssl rand -hex 32
-```
-
-Generate secrets on Windows PowerShell:
+Generate secrets on Linux: `openssl rand -hex 32`. On Windows PowerShell:
 
 ```powershell
 -join ((1..32) | ForEach-Object { '{0:x2}' -f (Get-Random -Maximum 256) })
@@ -106,7 +261,7 @@ Generate secrets on Windows PowerShell:
 
 `deploy/env.production` is git-ignored. Keep it that way.
 
-## 4. Start the stack
+### 4. Start the stack
 
 ```bash
 docker compose --env-file deploy/env.production -f docker-compose.prod.yml up -d --build
@@ -125,7 +280,7 @@ docker compose --env-file deploy/env.production -f docker-compose.prod.yml logs 
 
 Open `https://<DOMAIN>`.
 
-## 5. Smoke tests
+### 5. Smoke tests
 
 Replace `<DOMAIN>` and `<TEST_TOOLS_KEY>`:
 
@@ -135,15 +290,9 @@ curl -fsS "https://<DOMAIN>/config"
 curl -fsS -H "x-test-tools-key: <TEST_TOOLS_KEY>" "https://<DOMAIN>/api/test-tools/notifications"
 ```
 
-Then in a browser:
+Then run the same browser checks listed for Option A.
 
-1. `/request-service` — submit a lead and confirm it appears on `/dashboard` without refreshing.
-2. `/dashboard` — confirm 8 providers, quota counters and lead search/filter/pagination.
-3. `/test-tools` — unlock with `TEST_TOOLS_KEY`, generate 10 leads, run a payment simulation and a
-   duplicate callback, and retry notifications.
-4. `/dashboard` — click **Subscribe / Renew** on a provider and complete a Razorpay TEST payment.
-
-## 6. Updates and backups
+### 6. Updates and backups
 
 Update after pulling new code:
 
@@ -166,27 +315,20 @@ cat prowider-YYYY-MM-DD.sql | docker compose --env-file deploy/env.production -f
   psql -U postgres -d prowider
 ```
 
-## Alternative managed platforms
-
-If a VPS is not available, split the stack:
-
-- **Frontend:** Vercel (import the `frontend/` directory, set `BACKEND_URL` and `SOCKET_URL`).
-- **Backend + workers:** Render or Railway, using `backend/Dockerfile`. Run three processes:
-  API, `src/workers/allocation.ts`, `src/workers/notifications.ts`. WebSockets must be enabled.
-- **Database:** Neon, Supabase, Render PostgreSQL or Railway PostgreSQL. Run
-  `npx prisma migrate deploy` and the seed command once.
-
-This requires the platform account owner to create the services and provide the public URLs. The
-single-VPS Compose path avoids cross-service networking and WebSocket configuration.
-
 ## Troubleshooting
 
-- **Caddy certificate fails:** confirm the DNS record resolves to the server and ports 80/443 are
-  reachable from the internet. Check `docker compose ... logs caddy`.
-- **`/test-tools` says invalid key:** use the exact `TEST_TOOLS_KEY` from
-  `deploy/env.production`. See the README troubleshooting section.
-- **Dashboard is not live:** confirm `SOCKET_URL` is the public HTTPS origin and that
-  `https://<DOMAIN>/socket.io/` reaches the backend through Caddy.
+- **Render startup fails with a database URL error:** use the Neon direct connection string (no
+  `-pooler`), keep `sslmode=require`, and remove `channel_binding=require` if present.
+- **Vercel API calls time out or return 504 on first load:** the Render service was asleep. Wait for
+  it to wake (`https://<render-service>/health`), then configure the uptime pinger described above.
+- **Caddy certificate fails (VPS):** confirm the DNS record resolves to the server and ports 80/443
+  are reachable from the internet. Check `docker compose ... logs caddy`.
+- **`/test-tools` says invalid key:** use the exact `TEST_TOOLS_KEY` configured on the backend
+  (Render environment variables, or `deploy/env.production` on a VPS). See the README troubleshooting
+  section.
+- **Dashboard is not live:** confirm `SOCKET_URL` is the public backend origin and that the browser
+  can open a WebSocket to `wss://<render-service>/socket.io/` (or `wss://<DOMAIN>/socket.io/` on a
+  VPS).
 - **Payment order creation fails:** confirm `RAZORPAY_KEY_ID` starts with `rzp_test_` and the secret
   matches the same Razorpay TEST account.
 - **Notification worker logs SMTP warnings:** expected when SMTP is not configured. Jobs stay
