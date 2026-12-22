@@ -24,12 +24,14 @@ import {
 import {
   AuthError,
   clearSessionCookie,
+  createRealtimeToken,
   createSession,
   deleteSessionFromRequest,
   getSessionUser,
   loginUser,
   registerUser,
   sessionCookie,
+  type PublicUser,
 } from "./services/auth.js";
 import {
   enqueueEmailLog,
@@ -65,6 +67,13 @@ async function readJsonBody(
     return { ok: false, status: 400, error: "Invalid JSON" };
   }
 }
+
+const PUBLIC_API_PATHS = new Set([
+  "/api/auth/register",
+  "/api/auth/login",
+  "/api/auth/logout",
+  "/api/auth/me",
+]);
 
 function parseProviderId(raw: unknown): number {
   return typeof raw === "number"
@@ -210,6 +219,37 @@ async function handler(
       console.error("Session lookup failed", error instanceof Error ? error.name : "unknown");
       reply(503, { error: "Unable to load account." });
     }
+    return;
+  }
+
+  // Every remaining API route requires a registered, signed-in user. The only
+  // unauthenticated endpoints are health, register, login, logout and auth/me.
+  let currentUser: PublicUser | null = null;
+  if (
+    url.pathname.startsWith("/api/") &&
+    !PUBLIC_API_PATHS.has(url.pathname)
+  ) {
+    try {
+      currentUser = await getSessionUser(req);
+    } catch (error) {
+      console.error("Authentication check failed", error instanceof Error ? error.name : "unknown");
+      reply(503, { error: "Unable to verify your session. Please try again." });
+      return;
+    }
+    if (!currentUser) {
+      reply(401, {
+        error: "Authentication required. Please sign in or create an account.",
+      });
+      return;
+    }
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/realtime-token" && currentUser) {
+    const realtime = createRealtimeToken(currentUser.id);
+    reply(200, {
+      token: realtime.token,
+      expiresAt: realtime.expiresAt.toISOString(),
+    });
     return;
   }
 

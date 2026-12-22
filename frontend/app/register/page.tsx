@@ -33,7 +33,7 @@ export default function RegisterPage() {
         method: 'POST',
         body: JSON.stringify({ name: name.trim(), email: email.trim(), password }),
       });
-      router.push('/account');
+      router.push('/dashboard');
       router.refresh();
     } catch (err) {
       setError(

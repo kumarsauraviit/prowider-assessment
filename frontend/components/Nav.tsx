@@ -58,21 +58,23 @@ export function Nav() {
           <small>Lead distribution</small>
         </span>
       </Link>
-      <nav aria-label="Main navigation">
-        {links.map((link) => {
-          const active = pathname === link.href || pathname.startsWith(`${link.href}/`);
-          return (
-            <Link
-              key={link.href}
-              href={link.href}
-              className={active ? 'nav-link active' : 'nav-link'}
-              aria-current={active ? 'page' : undefined}
-            >
-              {link.label}
-            </Link>
-          );
-        })}
-      </nav>
+      {user ? (
+        <nav aria-label="Main navigation">
+          {links.map((link) => {
+            const active = pathname === link.href || pathname.startsWith(`${link.href}/`);
+            return (
+              <Link
+                key={link.href}
+                href={link.href}
+                className={active ? 'nav-link active' : 'nav-link'}
+                aria-current={active ? 'page' : undefined}
+              >
+                {link.label}
+              </Link>
+            );
+          })}
+        </nav>
+      ) : null}
       <nav aria-label="Account navigation" className="account-nav">
         <span className="nav-section-label">Account</span>
         {user ? (

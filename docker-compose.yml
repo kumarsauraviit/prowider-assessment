@@ -43,6 +43,7 @@ services:
       PROVIDER_EMAILS: ${PROVIDER_EMAILS:-}
       APP_URL: ${APP_URL:-http://localhost:3000}
       SESSION_TTL_DAYS: ${SESSION_TTL_DAYS:-7}
+      AUTH_SECRET: ${AUTH_SECRET:-change_me_local_auth_secret}
     command: >
       sh -c "npx prisma migrate deploy &&
              node node_modules/tsx/dist/cli.mjs prisma/seed.ts &&

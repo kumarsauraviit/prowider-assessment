@@ -3,6 +3,7 @@ import { Server } from 'socket.io';
 import type { Server as HttpServer } from 'node:http';
 import { db } from './db.js';
 import type { Prisma } from '@prisma/client';
+import { verifyRealtimeToken } from './services/auth.js';
 
 type Event = { type: 'allocated'; enquiryId: string; providerIds: number[] } | { type: 'pending'; enquiryId: string }
   | { type: 'provider-updated'; providerId: number };
@@ -14,6 +15,27 @@ export async function publish(tx: Prisma.TransactionClient, event: Event) {
 
 export function attachRealtime(server: HttpServer) {
   const io = new Server(server, { transports: ['websocket'] });
+  io.use(async (socket, next) => {
+    try {
+      const verified = verifyRealtimeToken(socket.handshake.auth?.token);
+      if (!verified) {
+        next(new Error('unauthorized'));
+        return;
+      }
+      const user = await db.user.findUnique({
+        where: { id: verified.userId },
+        select: { id: true },
+      });
+      if (!user) {
+        next(new Error('unauthorized'));
+        return;
+      }
+      socket.data.userId = user.id;
+      next();
+    } catch {
+      next(new Error('unauthorized'));
+    }
+  });
   io.on('connection', socket => {
     socket.on('join-provider-room', async (value: unknown, ack?: (result: unknown) => void) => {
       try {

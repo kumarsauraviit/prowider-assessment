@@ -47,8 +47,10 @@ try {
     REDIS_URL: '',
     APP_URL: 'http://127.0.0.1:3000',
     SESSION_TTL_DAYS: '7',
+    AUTH_SECRET: 'isolated-test-auth-secret',
   };
-  const run = (args) => execFileSync(process.execPath, args, { env, stdio: 'inherit' });
+  let testEnv = env;
+  const run = (args) => execFileSync(process.execPath, args, { env: testEnv, stdio: 'inherit' });
   run(['node_modules/prisma/build/index.js', 'migrate', 'deploy']);
   run(['node_modules/tsx/dist/cli.mjs', 'prisma/seed.ts']);
   server = spawn(process.execPath, ['node_modules/tsx/dist/cli.mjs', 'src/index.ts'], { env, stdio: 'inherit' });
@@ -65,6 +67,35 @@ try {
   }
   if (!ready) throw new Error('Test server did not start');
   await new Promise((resolve) => setTimeout(resolve, 1000));
+
+  // Register one shared user for the authenticated test files. The auth test itself
+  // creates and logs in its own separate users and also checks unauthenticated access.
+  const register = await fetch(env.TEST_API_URL + '/api/auth/register', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      name: 'Test Runner',
+      email: `runner-${Date.now()}@example.com`,
+      password: 'RunnerPassword123!',
+    }),
+  });
+  if (!register.ok) {
+    throw new Error(`Unable to register test runner user (${register.status}): ${await register.text()}`);
+  }
+  const registerBag = register.headers.getSetCookie
+    ? register.headers.getSetCookie()
+    : [register.headers.get('set-cookie')];
+  const authCookie = (registerBag.find((c) => c && c.startsWith('prowider_session=')) ?? '').split(';')[0];
+  if (!authCookie) throw new Error('Test runner session cookie missing');
+  const tokenResponse = await fetch(env.TEST_API_URL + '/api/realtime-token', {
+    headers: { cookie: authCookie },
+  });
+  if (!tokenResponse.ok) {
+    throw new Error(`Unable to obtain realtime token (${tokenResponse.status})`);
+  }
+  const { token: socketToken } = await tokenResponse.json();
+  if (!socketToken) throw new Error('Realtime token missing');
+  testEnv = { ...env, TEST_AUTH_COOKIE: authCookie, TEST_SOCKET_TOKEN: socketToken };
 
   run(['node_modules/tsx/dist/cli.mjs', 'tests/payment-verification.ts']);
   run(['node_modules/tsx/dist/cli.mjs', 'tests/subscriptions.ts']);

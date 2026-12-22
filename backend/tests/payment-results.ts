@@ -22,7 +22,11 @@ try {
   assert.equal((await db.provider.findUniqueOrThrow({where:{id:1}})).subscriptionStatus,'ACTIVE');
   const totalBefore = (await db.provider.findUniqueOrThrow({where:{id:1}})).totalLeadsReceived;
   const reset = await fetch(process.env.TEST_API_URL + '/api/test-tools/providers/1/reset-quota', {
-    method: 'POST', headers: { 'x-test-tools-key': process.env.TEST_TOOLS_KEY ?? '' },
+    method: 'POST',
+    headers: {
+      'x-test-tools-key': process.env.TEST_TOOLS_KEY ?? '',
+      Cookie: process.env.TEST_AUTH_COOKIE ?? '',
+    },
   });
   assert.equal(reset.status, 200);
   assert.equal((await db.monthlyQuota.findUniqueOrThrow({where:{providerId_month:{providerId:1,month}}})).used,0);

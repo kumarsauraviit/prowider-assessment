@@ -127,6 +127,7 @@ If the push is rejected because the OAuth token lacks the `workflow` scope, eith
    | `NOTIFICATION_FROM` | From address, e.g. the Gmail address |
    | `APP_URL` | Vercel URL, e.g. `https://prowider-frontend.vercel.app` |
    | `SESSION_TTL_DAYS` | `7` (optional) |
+   | `AUTH_SECRET` | New random secret (e.g. 64 hex chars) used to sign Socket.IO realtime tokens |
    | `PROVIDER_EMAILS` | Optional JSON mapping e.g. `{"1":"provider1@example.com"}`; leave unset to pause provider lead emails while account emails still work |
 
    Generate secrets in PowerShell:
@@ -137,7 +138,7 @@ If the push is rejected because the OAuth token lacks the `workflow` scope, eith
 
    ```powershell
    railway variable set DATABASE_URL --stdin --service prowider-backend --skip-deploys
-   # repeat for each key: HOST, PORT, RUN_WORKERS, RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET,
+   # repeat for each key: HOST, PORT, RUN_WORKERS, AUTH_SECRET, RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET,
    # TEST_TOOLS_KEY, TEST_PAYMENT_SECRET, SMTP_*, NOTIFICATION_FROM, APP_URL, SESSION_TTL_DAYS
    # or: railway variable set "HOST=0.0.0.0" --service prowider-backend --skip-deploys
    ```
@@ -261,15 +262,21 @@ curl.exe -H "x-test-tools-key: <TEST_TOOLS_KEY>" https://<FRONTEND>/api/test-too
 `/config` must return `{"socketUrl":"https://<railway-domain>"}`. The test-tools request must return
 `200` with the key and `401` without it.
 
+Access control checks: while signed out, `/`, `/dashboard`, `/request-service`, `/test-tools` and
+`/account` redirect to `/login`, and `/api/dashboard/stats`, `/api/providers`, `/api/enquiries` (GET/POST),
+`/api/subscribe`, `/api/payment/create-order` and `/api/test-tools/*` (even with the key) return `401`.
+Socket.IO connections without a valid realtime token fail with `unauthorized`.
+
 Then in a browser:
 
 1. `/register` — create an account; the account page should show the profile and the welcome email in
    **Email delivery history**. The status moves from `QUEUED` to `SENT` once the BullMQ worker delivers
-   it through the Vercel relay.
+   it through the Vercel relay. After registration you land on the protected `/dashboard`.
 2. `/account` — click **Send test email** and confirm another `SENT` row appears. Use **Retry** on a
-   failed email to requeue it. Sign out and confirm `/account` redirects to `/login`; sign in again to
-   confirm the session cookie works.
-3. `/request-service` — submit a lead and confirm it appears on `/dashboard` without refreshing.
+   failed email to requeue it. Sign out and confirm `/` and `/account` redirect to `/login`; sign in
+   again to confirm the session cookie works.
+3. `/request-service` — submit a lead and confirm it appears on `/dashboard` without refreshing (the
+   live Socket.IO indicator should show **Live**).
 4. `/dashboard` — confirm 8 providers, quota counters and lead search/filter/pagination.
 5. `/test-tools` — unlock with `TEST_TOOLS_KEY`, generate 10 leads, run a payment simulation and a
    duplicate callback, and retry notifications.
@@ -393,6 +400,7 @@ Set:
 - `POSTGRES_PASSWORD` — long URL-safe password
 - `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` — Razorpay TEST keys
 - `TEST_TOOLS_KEY`, `TEST_PAYMENT_SECRET` — two different long random values
+- `AUTH_SECRET` — long random secret used to sign Socket.IO realtime tokens
 - `SMTP_USER`, `SMTP_PASS`, `SMTP_HOST`, `SMTP_PORT`, `NOTIFICATION_FROM` — SMTP account used by the
   BullMQ email worker for welcome/test account emails and provider notifications (Gmail: use a
   16-character App Password)
@@ -492,9 +500,13 @@ Option A (Railway) instead; the application configuration is identical.
   loops query PostgreSQL every 60 seconds, which normally keeps the Railway service active.
 - **Caddy certificate fails (VPS):** confirm the DNS record resolves to the server and ports 80/443
   are reachable from the internet. Check `docker compose ... logs caddy`.
+- **Every page redirects to `/login` / API returns `401 Authentication required`:** all service pages
+  and APIs now require an account. Create one at `/register` or sign in at `/login`. For direct API
+  calls, send the `prowider_session` cookie returned by `/api/auth/login`; for Socket.IO, pass the token
+  from `/api/realtime-token` as `auth.token`.
 - **`/test-tools` says invalid key:** use the exact `TEST_TOOLS_KEY` configured on the backend
-  (Railway variables, Render environment variables, or `deploy/env.production` on a VPS). See the
-  README troubleshooting section.
+  (Railway variables, Render environment variables, or `deploy/env.production` on a VPS). The account
+  session and key are both required. See the README troubleshooting section.
 - **Dashboard is not live:** confirm `SOCKET_URL` is the public backend origin and that the browser
   can open a WebSocket to `wss://<railway-domain>/socket.io/` (or `wss://<render-service>/socket.io/`
   or `wss://<DOMAIN>/socket.io/`). Check the browser console and the backend logs.

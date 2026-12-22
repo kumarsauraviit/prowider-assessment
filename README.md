@@ -53,8 +53,11 @@ through the protected `/api/email-relay` route on Vercel, which sends over the c
   dashboard without a browser refresh, including quota counters and lead rows.
 - **Basic authentication (`/register`, `/login`, `/account`)** - email/password accounts stored in the
   PostgreSQL `User` table. Passwords are hashed with `scrypt`; login creates a random session token stored
-  as a SHA-256 hash in `Session` and sent to the browser as an `HttpOnly`, `SameSite=Lax` cookie. The
-  `/account` page shows the signed-in profile and redirects unauthenticated visitors to `/login`.
+  as a SHA-256 hash in `Session` and sent to the browser as an `HttpOnly`, `SameSite=Lax` cookie. **All
+  service pages and APIs require a signed-in account:** unauthenticated page requests are redirected to
+  `/login` by `frontend/proxy.ts`, every backend API except register/login/logout/me returns `401`, and
+  Socket.IO requires a short-lived HMAC realtime token obtained from `/api/realtime-token`. The `/account`
+  page shows the signed-in profile and email history.
 - **BullMQ email service** - registration writes a welcome `EmailLog` row and enqueues it in Redis via
   BullMQ; `/account` can queue a test email and list delivery history/status. A BullMQ worker (started by
   the notification worker or inside the API when `RUN_WORKERS=true`) delivers jobs with retries and
@@ -217,6 +220,7 @@ The Next.js server proxies `/api/*` to `BACKEND_URL` (default `http://127.0.0.1:
 | `EMAIL_RELAY_URL`, `EMAIL_RELAY_KEY` | Optional | When both are set, the BullMQ worker posts mail to this HTTPS relay instead of opening SMTP connections (used on Railway Free, where outbound SMTP is blocked) |
 | `APP_URL` | Optional | Public frontend origin used in account email links, e.g. `https://prowider-frontend.vercel.app` |
 | `SESSION_TTL_DAYS` | Optional | Login session lifetime in days (default `7`, maximum `90`) |
+| `AUTH_SECRET` | Recommended | Long random secret used to sign Socket.IO realtime tokens (falls back to `TEST_PAYMENT_SECRET` locally). Set a distinct value in production |
 | `HOST`, `PORT` | Optional | API bind host/port. Defaults: `127.0.0.1`, `5000` |
 | `RUN_WORKERS` | Optional | Set to `true` to run the allocation loop, notification poller and BullMQ email worker inside the API process (used by the Railway single-service deployment); keep unset/false when running separate workers |
 
@@ -250,13 +254,17 @@ test keys before deployment. Docker Compose defaults to `change_me_test_tools_ke
 
 ## Pages
 
+Only `/login` and `/register` are reachable without an account. Every other page requires the
+`prowider_session` cookie; visitors without it are redirected to `/login` (HTTP 307) by `proxy.ts`.
+If a cookie is stale/invalid, the first API call returns `401` and the client redirects to `/login`.
+
 - **`/register`** - creates a `User` (`name`, unique lowercase `email`, `scrypt` password hash), starts a
-  session, sets the `prowider_session` cookie, and queues a welcome email through BullMQ.
+  session, sets the `prowider_session` cookie, and queues a welcome email through BullMQ; then opens the
+  protected dashboard.
 - **`/login`** - verifies email/password and starts a new database-backed session. **Sign out** in the
   sidebar or `/account` deletes the session and clears the cookie.
-- **`/account`** - protected account page (redirects to `/login` when unauthenticated). Shows profile
-  details, a **Send test email** button and email delivery history with status, attempts, retry button for
-  failed emails, and last error.
+- **`/account`** - protected account page. Shows profile details, a **Send test email** button and email
+  delivery history with status, attempts, retry button for failed emails, and last error.
 - **`/request-service`** - public enquiry form. All fields are required and validated on the client and
   server. A successful response shows the enquiry ID, status (`Registered` or `Pending` with reason) and a
   link to the live dashboard. Duplicate mobile + service shows an error.
@@ -290,8 +298,15 @@ with `scrypt` and never returned in responses.
 | `GET /api/account/emails` | Authenticated. Returns the latest 25 account `EmailLog` entries with `status` (`PENDING` / `QUEUED` / `SENT` / `FAILED`), `attempts`, `lastError`, `sentAt`, `createdAt`. |
 | `POST /api/account/test-email` | Authenticated. Queues a test email to the signed-in user's email through BullMQ (`202 { queued, email, message }`). Returns `503` if SMTP is not configured. |
 | `POST /api/account/emails/:id/retry` | Authenticated. Resets a failed/pending email for this user to `PENDING`, queues it again on BullMQ and returns `202 { queued, message }`. Another user's email returns `404`. |
+| `GET /api/realtime-token` | Authenticated. Returns a short-lived HMAC-signed `{ token, expiresAt }` used in the Socket.IO handshake `auth.token`. |
 
-### Public endpoints
+### Authenticated endpoints
+
+**Every endpoint below requires a valid `prowider_session` cookie.** Unauthenticated requests receive
+`401 { "error": "Authentication required. Please sign in or create an account." }` — including
+`/api/dashboard/*`, `/api/providers*`, `/api/enquiries*`, `/api/payment/*`, `/api/subscribe` and
+`/api/test-tools/*`. The only unauthenticated APIs are `/health`, `/api/auth/register`,
+`/api/auth/login`, `/api/auth/logout` and `/api/auth/me`.
 
 | Method & path | Description |
 | --- | --- |
@@ -315,8 +330,10 @@ with `scrypt` and never returned in responses.
 
 ### Protected test-tools endpoints
 
-Every `/api/test-tools/*` request requires the header `x-test-tools-key: <TEST_TOOLS_KEY>`.
-Missing or invalid keys return `401`; if `TEST_TOOLS_KEY` is not configured, requests return `503`.
+Every `/api/test-tools/*` request requires **both** a signed-in session cookie and the header
+`x-test-tools-key: <TEST_TOOLS_KEY>`. A visitor with a key but no account gets `401`, and a signed-in
+user with a missing/invalid key also gets `401`; if `TEST_TOOLS_KEY` is not configured, requests return
+`503`. The `/test-tools` page itself is behind the login redirect.
 
 | Method & path | Description |
 | --- | --- |
@@ -338,7 +355,11 @@ and calls the same handler.
 
 ### Socket.IO
 
-The Socket.IO server shares the backend HTTP server and uses WebSocket transport.
+The Socket.IO server shares the backend HTTP server and uses WebSocket transport. The handshake requires
+authentication: `frontend/lib/realtime.ts` obtains a short-lived token from `GET /api/realtime-token` and
+passes it as `io(socketUrl, { auth: { token } })`. The backend verifies the HMAC signature and expiry with
+`AUTH_SECRET` and checks that the user still exists; connections without a valid token fail with
+`connect_error: unauthorized`.
 
 | Direction | Event | Meaning |
 | --- | --- | --- |
@@ -528,7 +549,9 @@ against the deployed Vercel relay with the real SMTP account. Tests cover:
 - `tests/subscriptions.ts` – pending subscription creation, verification input validation, webhook route
   absence (`404`)
 - `tests/auth.ts` – registration, password hashing, duplicate/validation errors, session cookies,
-  login/logout, authenticated email history and session deletion
+  login/logout, authenticated email history and session deletion; verifies anonymous access to
+  dashboard/provider/enquiry/test-tools/realtime-token endpoints returns `401` and obtains a realtime token
+- `tests/realtime.ts` – also verifies Socket.IO rejects connections without a valid realtime token
 - `tests/realtime.ts` – Socket.IO provider/admin routing, pending allocation and retry, concurrent
   submissions, reconnect data recovery
 - `tests/test-panel.ts` – simultaneous batches of 1, 10 and 20 leads: three distinct assignments for
@@ -558,8 +581,8 @@ The live demo uses this no-server deployment:
 - **Frontend** on Vercel (root directory `frontend`), with `BACKEND_URL` and `SOCKET_URL` pointing to
   the Railway service
 - **Backend + Socket.IO + in-process workers** on Railway Free: Docker image from `backend/Dockerfile`
-  with `RUN_WORKERS=true`; the container runs `prisma migrate deploy`, the idempotent seed, the API,
-  the worker loops and the BullMQ email worker on startup
+  with `RUN_WORKERS=true` and `AUTH_SECRET`; the container runs `prisma migrate deploy`, the idempotent
+  seed, the API, the worker loops and the BullMQ email worker on startup
 - **PostgreSQL** on Neon Free (direct, non-pooled connection string)
 - **Redis** on Railway Free (used by BullMQ; the backend's `REDIS_URL` uses the Redis TCP proxy/private
   address)
@@ -655,7 +678,7 @@ behind TLS), while `BACKEND_URL` is the server-to-server URL used by the Next.js
 | Testing functionality protected | `TEST_TOOLS_KEY` required on `/api/test-tools/*` and key gate on `/test-tools` |
 | 20 simultaneous leads reliability | Serializable transactions, row locks, unique keys, retry logic + isolated tests |
 | Notification failure record + safe retry | `Notification` jobs + notification worker + test-tools retry |
-| Basic authentication and user database | `User`, `Session`, `EmailLog` models; `/register`, `/login`, `/account`; `/api/auth/*` endpoints |
+| Basic authentication and user database | `User`, `Session`, `EmailLog` models; `/register`, `/login`, `/account`; `/api/auth/*`; all pages/APIs and Socket.IO require a signed-in user |
 | BullMQ background email worker | Redis queue `prowider-emails`; `src/services/email-queue.ts`; SMTP direct or Vercel HTTPS relay when SMTP egress is blocked |
 | `/test-tools` panel features | `frontend/components/TestToolsPanel.tsx` |
 | Installation, API docs, DB design, allocation/concurrency, webhook security/duplicate explanations | this README |

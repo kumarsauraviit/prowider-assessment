@@ -72,6 +72,34 @@ try {
   const anonymousMe = await request('/api/auth/me');
   assert.equal(anonymousMe.status, 401);
 
+  // Every service endpoint must reject visitors who are not signed in, even when
+  // they know the test-tools key.
+  for (const path of ['/api/dashboard/stats', '/api/providers', '/api/enquiries', '/api/realtime-token']) {
+    const response = await request(path);
+    assert.equal(response.status, 401, `${path} must require authentication`);
+  }
+  const anonymousEnquiry = await request('/api/enquiries', {
+    method: 'POST',
+    body: JSON.stringify({
+      customer: 'Anonymous',
+      mobile: '9000000000',
+      city: 'Test',
+      serviceId: 1,
+      description: 'Must be rejected',
+    }),
+  });
+  assert.equal(anonymousEnquiry.status, 401);
+  const anonymousTools = await request('/api/test-tools/notifications', {
+    headers: { 'x-test-tools-key': process.env.TEST_TOOLS_KEY ?? '' },
+  });
+  assert.equal(anonymousTools.status, 401);
+  assert.equal(await db.enquiry.count({ where: { customer: 'Anonymous' } }), 0);
+
+  // A signed-in user can obtain a short-lived realtime token for Socket.IO.
+  const realtime = await request('/api/realtime-token', { cookie });
+  assert.equal(realtime.status, 200);
+  assert.ok(typeof realtime.body.token === 'string' && realtime.body.token.includes('.'));
+
   // Validation and duplicate email errors.
   const shortPassword = await request('/api/auth/register', {
     method: 'POST',

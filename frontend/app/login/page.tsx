@@ -29,7 +29,7 @@ export default function LoginPage() {
         method: 'POST',
         body: JSON.stringify({ email: email.trim(), password }),
       });
-      router.push('/account');
+      router.push('/dashboard');
       router.refresh();
     } catch (err) {
       setError(

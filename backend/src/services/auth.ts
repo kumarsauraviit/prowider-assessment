@@ -208,3 +208,47 @@ export function sessionCookie(token: string): string {
 export function clearSessionCookie(): string {
   return `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0;${secureFlag()}`;
 }
+
+function realtimeSecret(): string {
+  return (
+    process.env.AUTH_SECRET?.trim() ||
+    process.env.TEST_PAYMENT_SECRET?.trim() ||
+    'prowider-local-realtime-secret'
+  );
+}
+
+const REALTIME_TOKEN_TTL_SECONDS = 60 * 60;
+
+/**
+ * Short-lived HMAC token used to authenticate the direct Socket.IO connection.
+ * The HttpOnly session cookie belongs to the frontend origin, so the browser
+ * cannot send it to the separate backend origin during the WebSocket handshake.
+ */
+export function createRealtimeToken(userId: string): { token: string; expiresAt: Date } {
+  const exp = Math.floor(Date.now() / 1000) + REALTIME_TOKEN_TTL_SECONDS;
+  const payload = Buffer.from(JSON.stringify({ sub: userId, exp }), 'utf8').toString('base64url');
+  const signature = crypto.createHmac('sha256', realtimeSecret()).update(payload).digest('base64url');
+  return { token: `${payload}.${signature}`, expiresAt: new Date(exp * 1000) };
+}
+
+export function verifyRealtimeToken(token: unknown): { userId: string } | null {
+  if (typeof token !== 'string' || token.length < 10 || token.length > 2048) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payload, signature] = parts;
+  if (!payload || !signature) return null;
+  try {
+    const expected = crypto.createHmac('sha256', realtimeSecret()).update(payload).digest();
+    const supplied = Buffer.from(signature, 'base64url');
+    if (supplied.length !== expected.length || !crypto.timingSafeEqual(supplied, expected)) return null;
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      sub?: unknown;
+      exp?: unknown;
+    };
+    if (typeof parsed.sub !== 'string' || !parsed.sub || typeof parsed.exp !== 'number') return null;
+    if (parsed.exp <= Math.floor(Date.now() / 1000)) return null;
+    return { userId: parsed.sub };
+  } catch {
+    return null;
+  }
+}

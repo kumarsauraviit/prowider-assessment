@@ -2,7 +2,15 @@
 import { db } from '../src/db.js';
 const base = process.env.TEST_API_URL ?? 'http://127.0.0.1:5501';
 try {
-  const post = (path: string, body: unknown) => fetch(base+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const cookie = process.env.TEST_AUTH_COOKIE ?? '';
+  const post = (path: string, body: unknown) => fetch(base+path,{method:'POST',headers:{'Content-Type':'application/json',Cookie:cookie},body:JSON.stringify(body)});
+  // Subscription endpoints require a signed-in user.
+  const anonymous = await fetch(base + '/api/subscribe', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ providerId: 'provider_1' }),
+  });
+  assert.equal(anonymous.status, 401);
   const providerBefore = await db.provider.findUniqueOrThrow({where:{id:1}});
   const response = await post('/api/subscribe',{providerId:'provider_1'});
   assert.equal(response.status,201);

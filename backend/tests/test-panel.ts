@@ -6,7 +6,7 @@ let n=0;
 try {
   for (const count of [1,10,20]) {
     const results=await Promise.allSettled(Array.from({length:count},async (_,i)=>{
-      const r=await fetch(base+'/api/enquiries',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+      const r=await fetch(base+'/api/enquiries',{method:'POST',headers:{'Content-Type':'application/json',Cookie:process.env.TEST_AUTH_COOKIE ?? ''},body:JSON.stringify({
         customer:'Panel fixture',mobile:'980000'+String(++n).padStart(4,'0'),city:'Test',serviceId:i%3+1,description:'Panel concurrency test',
       })});
       assert.equal(r.status,201);return await r.json() as {id:string;status:string};

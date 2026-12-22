@@ -5,11 +5,12 @@ import { monthKey } from '../src/services/allocation.js';
 const base = process.env.TEST_API_URL;
 if (!base) throw new Error('Use the isolated test runner');
 const key = process.env.TEST_TOOLS_KEY ?? '';
-const headers = { 'Content-Type': 'application/json', 'x-test-tools-key': key };
+const cookie = process.env.TEST_AUTH_COOKIE ?? '';
+const authHeaders = { Cookie: cookie };
 const post = async (path: string, body?: unknown, extraHeaders: Record<string, string> = {}) => {
   const response = await fetch(base + path, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...extraHeaders },
+    headers: { 'Content-Type': 'application/json', ...authHeaders, ...extraHeaders },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   return { status: response.status, body: await response.json() as any };
@@ -17,12 +18,17 @@ const post = async (path: string, body?: unknown, extraHeaders: Record<string, s
 const month = monthKey();
 
 try {
-  // Test-tool protection: ordinary visitors without the shared key are rejected.
+  // Test-tool protection: a valid key without a signed-in user is rejected, and a
+  // signed-in user without the shared key is rejected too.
+  const anonymousWithKey = await fetch(base + '/api/test-tools/notifications', {
+    headers: { 'x-test-tools-key': key },
+  });
+  assert.equal(anonymousWithKey.status, 401);
   const noKey = await post('/api/test-tools/retry-pending');
   assert.equal(noKey.status, 401);
   const wrongKey = await post('/api/test-tools/payments/simulate', { providerId: 'provider_4', outcome: 'success' }, { 'x-test-tools-key': 'wrong' });
   assert.equal(wrongKey.status, 401);
-  const notificationsNoKey = await fetch(base + '/api/test-tools/notifications');
+  const notificationsNoKey = await fetch(base + '/api/test-tools/notifications', { headers: authHeaders });
   assert.equal(notificationsNoKey.status, 401);
 
   // Invalid signature simulation is rejected without changing the provider.
@@ -110,7 +116,7 @@ try {
     where: { assignmentId: assignment.id },
     data: { status: 'FAILED', attempts: 5, lastError: 'SMTP unavailable' },
   });
-  const listed = await fetch(base + '/api/test-tools/notifications', { headers: { 'x-test-tools-key': key } });
+  const listed = await fetch(base + '/api/test-tools/notifications', { headers: { 'x-test-tools-key': key, ...authHeaders } });
   assert.equal(listed.status, 200);
   const listedBody = await listed.json() as any;
   assert.ok(listedBody.counts.FAILED >= 1);
@@ -126,11 +132,11 @@ try {
   assert.equal(await db.assignment.count({ where: { enquiryId: lead.body.id } }), assignmentCount);
 
   // Provider dashboard lead search / service filter / pagination endpoint.
-  const leadList = await fetch(base + '/api/providers/1/leads?search=Retry%20fixture&service=1&page=1&limit=1').then((r) => r.json()) as any;
+  const leadList = await fetch(base + '/api/providers/1/leads?search=Retry%20fixture&service=1&page=1&limit=1', { headers: authHeaders }).then((r) => r.json()) as any;
   assert.equal(leadList.total, 1);
   assert.equal(leadList.items.length, 1);
   assert.equal(leadList.items[0].enquiry.customer, 'Retry fixture');
-  const wrongService = await fetch(base + '/api/providers/1/leads?search=Retry%20fixture&service=2').then((r) => r.json()) as any;
+  const wrongService = await fetch(base + '/api/providers/1/leads?search=Retry%20fixture&service=2', { headers: authHeaders }).then((r) => r.json()) as any;
   assert.equal(wrongService.total, 0);
 
   console.log('Test tools protection, payment simulation, notification retry and lead filters passed.');

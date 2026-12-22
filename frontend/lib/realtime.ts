@@ -20,6 +20,18 @@ async function resolveSocketUrl(): Promise<string> {
   return process.env.NEXT_PUBLIC_SOCKET_URL ?? 'http://127.0.0.1:5000';
 }
 
+async function resolveRealtimeToken(): Promise<string> {
+  const response = await fetch('/api/realtime-token', { cache: 'no-store' });
+  if (response.status === 401) {
+    if (typeof window !== 'undefined') window.location.assign('/login');
+    throw new Error('Not authenticated');
+  }
+  if (!response.ok) throw new Error('Unable to authenticate realtime connection.');
+  const data = (await response.json()) as { token?: string };
+  if (!data.token) throw new Error('Realtime token missing.');
+  return data.token;
+}
+
 export async function connectDashboard({
   admin = false,
   providerIds = [],
@@ -27,7 +39,12 @@ export async function connectDashboard({
   onConnection,
 }: RealtimeOptions): Promise<() => void> {
   const socketUrl = await resolveSocketUrl();
-  const socket = io(socketUrl, { transports: ['websocket'], autoConnect: false });
+  const token = await resolveRealtimeToken();
+  const socket = io(socketUrl, {
+    transports: ['websocket'],
+    autoConnect: false,
+    auth: { token },
+  });
 
   const join = () => {
     for (const id of providerIds) socket.emit('join-provider-room', id);

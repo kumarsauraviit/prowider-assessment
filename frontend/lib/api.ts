@@ -36,8 +36,20 @@ export async function api<T>(path: string, options: ApiOptions = {}): Promise<T>
   }
   if (!response.ok) {
     const payload = (data ?? {}) as { error?: unknown; code?: unknown };
+    const message =
+      typeof payload.error === 'string' ? payload.error : `Request failed (${response.status})`;
+    if (
+      response.status === 401 &&
+      typeof window !== 'undefined' &&
+      !path.startsWith('/api/auth/') &&
+      /authentication required|not authenticated/i.test(message) &&
+      window.location.pathname !== '/login' &&
+      window.location.pathname !== '/register'
+    ) {
+      window.location.assign('/login');
+    }
     throw new ApiError(
-      typeof payload.error === 'string' ? payload.error : `Request failed (${response.status})`,
+      message,
       response.status,
       typeof payload.code === 'string' ? payload.code : undefined,
     );
