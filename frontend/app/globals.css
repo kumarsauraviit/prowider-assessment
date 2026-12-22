@@ -162,6 +162,74 @@ code {
   line-height: 1.45;
 }
 
+.account-nav {
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+  padding-top: 1rem;
+}
+
+.nav-section-label {
+  color: #7f93b6;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  padding: 0 0.75rem 0.15rem;
+}
+
+.sidebar-user {
+  color: #9fb0cf;
+  font-size: 0.74rem;
+  padding: 0 0.75rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar .nav-button {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+  color: #c5d1e8;
+  font-weight: 500;
+  font-size: 0.9rem;
+  padding: 0.6rem 0.75rem;
+}
+
+.sidebar .nav-button:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: transparent;
+}
+
+.profile-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 0.75rem;
+  margin-top: 1rem;
+}
+
+.profile-list > div {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 0.6rem 0.75rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.profile-list span {
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+.profile-list strong {
+  font-size: 0.9rem;
+}
+
 .main {
   padding: 2rem clamp(1rem, 3vw, 2.5rem) 3rem;
   min-width: 0;

@@ -2,6 +2,7 @@ name: prowider
 
 x-backend-env: &backend-env
   DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in deploy/env.production}@postgres:5432/prowider?schema=public
+  REDIS_URL: redis://redis:6379
   HOST: 0.0.0.0
   PORT: "5000"
   RAZORPAY_KEY_ID: ${RAZORPAY_KEY_ID:?Set RAZORPAY_KEY_ID in deploy/env.production}
@@ -14,6 +15,8 @@ x-backend-env: &backend-env
   SMTP_PORT: ${SMTP_PORT:-587}
   NOTIFICATION_FROM: ${NOTIFICATION_FROM:-}
   PROVIDER_EMAILS: ${PROVIDER_EMAILS:-}
+  APP_URL: ${APP_URL:-}
+  SESSION_TTL_DAYS: ${SESSION_TTL_DAYS:-7}
 
 services:
   postgres:
@@ -31,6 +34,18 @@ services:
       timeout: 5s
       retries: 12
 
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - prowider_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
   backend:
     build: ./backend
     restart: unless-stopped
@@ -41,6 +56,8 @@ services:
              node node_modules/tsx/dist/cli.mjs src/index.ts"
     depends_on:
       postgres:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     healthcheck:
       test:
@@ -116,5 +133,6 @@ services:
 
 volumes:
   prowider_pgdata:
+  prowider_redisdata:
   caddy_data:
   caddy_config:

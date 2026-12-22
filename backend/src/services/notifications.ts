@@ -1,5 +1,15 @@
-import nodemailer from 'nodemailer';
 import { db } from '../db.js';
+import {
+  createMailTransport,
+  notificationConfig,
+  type NotificationConfig,
+} from './email-config.js';
+import {
+  enqueueProviderNotification,
+  isEmailQueueConfigured,
+} from './email-queue.js';
+
+export { notificationConfig };
 
 export type NotificationJobResult = {
   configured: boolean;
@@ -7,54 +17,63 @@ export type NotificationJobResult = {
   sent: number;
   failed: number;
   skipped: number;
+  queued: number;
 };
 
-type NotificationConfig = {
-  user: string;
-  pass: string;
-  from: string;
-  addresses: Record<string, string>;
-  host: string;
-  port: number;
-};
-
-export function notificationConfig(): NotificationConfig | null {
-  const user = process.env.SMTP_USER;
-  const pass = process.env.SMTP_PASS;
-  const rawAddresses = process.env.PROVIDER_EMAILS;
-  if (!user || !pass || !rawAddresses) return null;
-  let addresses: Record<string, string>;
-  try {
-    const parsed = JSON.parse(rawAddresses);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    addresses = Object.fromEntries(
-      Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
-    );
-  } catch {
-    return null;
-  }
-  const port = Number(process.env.SMTP_PORT ?? 587);
-  return {
-    user,
-    pass,
-    from: process.env.NOTIFICATION_FROM ?? user,
-    addresses,
-    host: process.env.SMTP_HOST ?? 'smtp.gmail.com',
-    port: Number.isFinite(port) ? port : 587,
+/**
+ * Enqueues pending/failed provider notification rows onto the BullMQ email queue.
+ * A row is claimed atomically (status QUEUED + queuedAt) before enqueueing so
+ * overlapping polls cannot enqueue the same notification twice. Stale QUEUED rows
+ * (for example after a worker crash) are recovered after ten minutes.
+ */
+async function enqueuePendingNotifications(): Promise<NotificationJobResult> {
+  const summary: NotificationJobResult = {
+    configured: true,
+    processed: 0,
+    sent: 0,
+    failed: 0,
+    skipped: 0,
+    queued: 0,
   };
+  await db.notification.updateMany({
+    where: { status: 'QUEUED', queuedAt: { lt: new Date(Date.now() - 10 * 60 * 1000) } },
+    data: { status: 'PENDING', queuedAt: null },
+  });
+  const jobs = await db.notification.findMany({
+    where: { status: { in: ['PENDING', 'FAILED'] }, attempts: { lt: 5 } },
+    orderBy: { assignment: { receivedAt: 'asc' } },
+    select: { id: true },
+  });
+  for (const job of jobs) {
+    const claimed = await db.notification.updateMany({
+      where: { id: job.id, status: { in: ['PENDING', 'FAILED'] } },
+      data: { status: 'QUEUED', queuedAt: new Date() },
+    });
+    if (claimed.count !== 1) {
+      summary.skipped++;
+      continue;
+    }
+    const queued = await enqueueProviderNotification(job.id);
+    summary.processed++;
+    if (queued) {
+      summary.queued++;
+    } else {
+      await db.notification.updateMany({
+        where: { id: job.id, status: 'QUEUED' },
+        data: { status: 'PENDING', queuedAt: null },
+      });
+      summary.failed++;
+    }
+  }
+  return summary;
 }
 
-// Sends pending / retryable notification jobs. Assignments and quotas are never touched here,
-// so a retry cannot create duplicate lead assignments.
-export async function processNotificationJobs(): Promise<NotificationJobResult> {
-  const config = notificationConfig();
-  if (!config) return { configured: false, processed: 0, sent: 0, failed: 0, skipped: 0 };
-  const mail = nodemailer.createTransport({
-    host: config.host,
-    port: config.port,
-    secure: config.port === 465,
-    auth: { user: config.user, pass: config.pass },
-  });
+// Fallback used when REDIS_URL is not configured (for example local development
+// or isolated tests). Production deployments use BullMQ through the queue path.
+async function processNotificationJobsDirect(
+  config: NotificationConfig,
+): Promise<NotificationJobResult> {
+  const mail = createMailTransport(config);
   const jobs = await db.notification.findMany({
     where: { status: { in: ['PENDING', 'FAILED'] }, attempts: { lt: 5 } },
     orderBy: { assignment: { receivedAt: 'asc' } },
@@ -66,77 +85,96 @@ export async function processNotificationJobs(): Promise<NotificationJobResult> 
     sent: 0,
     failed: 0,
     skipped: 0,
+    queued: 0,
   };
-  for (const job of jobs) {
-    try {
-      const outcome = await db.$transaction(
-        async (tx) => {
-          const locked = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "Notification" WHERE id = ${job.id} FOR UPDATE SKIP LOCKED`;
-          if (!locked.length) return 'SKIPPED' as const;
-          const current = await tx.notification.findUniqueOrThrow({
-            where: { id: job.id },
-            include: {
-              assignment: {
-                include: { enquiry: { include: { service: true } } },
-              },
-            },
-          });
-          if (
-            current.status === 'SENT' ||
-            current.attempts >= 5 ||
-            current.assignment.enquiry.status !== 'Registered'
-          ) {
-            return 'SKIPPED' as const;
-          }
-          const { assignment } = current;
-          const e = assignment.enquiry;
-          try {
-            const to = config.addresses[String(assignment.providerId)];
-            if (!to) throw new Error('Provider email not configured');
-            await mail.sendMail({
-              from: config.from,
-              to,
-              messageId: `<${current.id}@prowider.local>`,
-              subject: `New ${e.service.name} enquiry`,
-              text: `${e.customer}\n${e.mobile}\n${e.city}\n${e.description}`,
-            });
-            await tx.notification.update({
+  try {
+    for (const job of jobs) {
+      try {
+        const outcome = await db.$transaction(
+          async (tx) => {
+            const locked = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "Notification" WHERE id = ${job.id} FOR UPDATE SKIP LOCKED`;
+            if (!locked.length) return 'SKIPPED' as const;
+            const current = await tx.notification.findUniqueOrThrow({
               where: { id: job.id },
-              data: { status: 'SENT', attempts: { increment: 1 }, lastError: null },
-            });
-            return 'SENT' as const;
-          } catch (error) {
-            await tx.notification.update({
-              where: { id: job.id },
-              data: {
-                status: 'FAILED',
-                attempts: { increment: 1 },
-                lastError: error instanceof Error ? error.message.slice(0, 500) : 'Delivery failed',
+              include: {
+                assignment: {
+                  include: { enquiry: { include: { service: true } } },
+                },
               },
             });
-            return 'FAILED' as const;
-          }
-        },
-        { timeout: 60000 },
-      );
-      summary.processed++;
-      if (outcome === 'SENT') summary.sent++;
-      else if (outcome === 'FAILED') summary.failed++;
-      else summary.skipped++;
-    } catch (e) {
-      console.error('Notification job failed', job.id, e instanceof Error ? e.name : 'unknown');
-      summary.processed++;
-      summary.failed++;
+            if (
+              current.status === 'SENT' ||
+              current.attempts >= 5 ||
+              current.assignment.enquiry.status !== 'Registered'
+            ) {
+              return 'SKIPPED' as const;
+            }
+            const { assignment } = current;
+            const e = assignment.enquiry;
+            try {
+              const to = config.addresses[String(assignment.providerId)];
+              if (!to) throw new Error('Provider email not configured');
+              await mail.sendMail({
+                from: config.from,
+                to,
+                messageId: `<${current.id}@prowider.local>`,
+                subject: `New ${e.service.name} enquiry`,
+                text: `${e.customer}\n${e.mobile}\n${e.city}\n${e.description}`,
+              });
+              await tx.notification.update({
+                where: { id: job.id },
+                data: { status: 'SENT', attempts: { increment: 1 }, lastError: null },
+              });
+              return 'SENT' as const;
+            } catch (error) {
+              await tx.notification.update({
+                where: { id: job.id },
+                data: {
+                  status: 'FAILED',
+                  attempts: { increment: 1 },
+                  lastError: error instanceof Error ? error.message.slice(0, 500) : 'Delivery failed',
+                },
+              });
+              return 'FAILED' as const;
+            }
+          },
+          { timeout: 60000 },
+        );
+        summary.processed++;
+        if (outcome === 'SENT') summary.sent++;
+        else if (outcome === 'FAILED') summary.failed++;
+        else summary.skipped++;
+      } catch (e) {
+        console.error('Notification job failed', job.id, e instanceof Error ? e.name : 'unknown');
+        summary.processed++;
+        summary.failed++;
+      }
     }
+  } finally {
+    mail.close();
   }
   return summary;
+}
+
+// Sends pending / retryable notification jobs. Assignments and quotas are never touched here,
+// so a retry cannot create duplicate lead assignments. When REDIS_URL is configured the
+// emails are queued as BullMQ jobs and delivered by the BullMQ email worker.
+export async function processNotificationJobs(): Promise<NotificationJobResult> {
+  const config = notificationConfig();
+  if (!config) {
+    return { configured: false, processed: 0, sent: 0, failed: 0, skipped: 0, queued: 0 };
+  }
+  if (isEmailQueueConfigured()) {
+    return enqueuePendingNotifications();
+  }
+  return processNotificationJobsDirect(config);
 }
 
 // Requeues every failed notification, including jobs that already reached the five-attempt limit.
 export async function resetFailedNotifications(): Promise<number> {
   const result = await db.notification.updateMany({
     where: { status: 'FAILED' },
-    data: { status: 'PENDING', attempts: 0, lastError: null },
+    data: { status: 'PENDING', attempts: 0, lastError: null, queuedAt: null },
   });
   return result.count;
 }

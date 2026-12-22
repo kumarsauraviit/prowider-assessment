@@ -3,8 +3,8 @@
 This project supports these deployment paths:
 
 - **Option A — Free-tier managed deployment (used for the live demo):** Vercel (Next.js
-  frontend) + Railway (backend, Socket.IO and in-process workers) + Neon (PostgreSQL). No server to
-  manage and no credit card required.
+  frontend + protected SMTP relay) + Railway (backend, Socket.IO, in-process workers, BullMQ email
+  worker, Redis) + Neon (PostgreSQL). No server to manage and no credit card required.
 - **Option B — Single VPS:** Docker Compose + Caddy with automatic HTTPS.
 - **Option C — Render Blueprint (optional alternative):** `render.yaml` defines the same backend as a
   Render Docker web service. Render may require payment-method verification for new accounts before
@@ -15,6 +15,8 @@ This project supports these deployment paths:
 | Piece | URL |
 | --- | --- |
 | Frontend (demo) | <https://prowider-frontend.vercel.app> |
+| Create account / sign in | <https://prowider-frontend.vercel.app/register> · <https://prowider-frontend.vercel.app/login> |
+| Account and email history | <https://prowider-frontend.vercel.app/account> |
 | Backend API / Socket.IO | <https://prowider-backend-production.up.railway.app> |
 | Health check | <https://prowider-backend-production.up.railway.app/health> |
 | Source repository | <https://github.com/kumarsauraviit/prowider-assessment> |
@@ -25,14 +27,16 @@ This project supports these deployment paths:
 
 | Piece | Platform | Notes |
 | --- | --- | --- |
-| Frontend | Vercel Hobby | Next.js app from `frontend/`. Proxies `/api/*` server-side to Railway |
-| Backend | Railway Free | Docker image from `backend/Dockerfile`; API + Socket.IO; `RUN_WORKERS=true` runs both worker loops inside the API process |
-| Database | Neon Free | PostgreSQL; the container runs migrations and the idempotent seed at startup |
+| Frontend | Vercel Hobby | Next.js app from `frontend/`. Proxies `/api/*` (including auth cookies) server-side to Railway. Hosts the protected `/api/email-relay` route |
+| Backend | Railway Free | Docker image from `backend/Dockerfile`; API + Socket.IO; `RUN_WORKERS=true` runs the allocation loop, notification poller and BullMQ email worker inside the API process |
+| Database | Neon Free | PostgreSQL; the container runs migrations (including `User`, `Session`, `EmailLog`) and the idempotent seed at startup |
+| Queue | Railway Redis | Redis service for BullMQ email jobs (`REDIS_URL` on the backend) |
+| Email egress | Vercel `/api/email-relay` | Railway Free blocks outbound SMTP, so the BullMQ worker posts messages over HTTPS to Vercel, which sends them via Gmail/SMTP on port 587 using the configured credentials |
 
 Railway publishes the backend on a public HTTPS origin (`*.up.railway.app`) and supports inbound
 WebSocket connections, so the browser connects to Socket.IO over `wss://`. The Next.js app serves the
-same-origin REST proxy and the browser opens the Socket.IO connection directly to the Railway URL
-returned by `/config`.
+same-origin REST proxy (forwarding `Cookie` and `Set-Cookie` for authentication) and the browser opens
+the Socket.IO connection directly to the Railway URL returned by `/config`.
 
 ### Accounts you need
 
@@ -116,6 +120,14 @@ If the push is rejected because the OAuth token lacks the `workflow` scope, eith
    | `RAZORPAY_KEY_SECRET` | Matching Razorpay TEST key secret |
    | `TEST_TOOLS_KEY` | New random secret, e.g. 64 hex chars |
    | `TEST_PAYMENT_SECRET` | Different new random secret |
+   | `SMTP_USER` | SMTP account, e.g. the Gmail address |
+   | `SMTP_PASS` | SMTP app password (Gmail: 16-character App Password) |
+   | `SMTP_HOST` | `smtp.gmail.com` (or your provider host) |
+   | `SMTP_PORT` | `587` (STARTTLS) or `465` (implicit TLS) |
+   | `NOTIFICATION_FROM` | From address, e.g. the Gmail address |
+   | `APP_URL` | Vercel URL, e.g. `https://prowider-frontend.vercel.app` |
+   | `SESSION_TTL_DAYS` | `7` (optional) |
+   | `PROVIDER_EMAILS` | Optional JSON mapping e.g. `{"1":"provider1@example.com"}`; leave unset to pause provider lead emails while account emails still work |
 
    Generate secrets in PowerShell:
 
@@ -126,9 +138,24 @@ If the push is rejected because the OAuth token lacks the `workflow` scope, eith
    ```powershell
    railway variable set DATABASE_URL --stdin --service prowider-backend --skip-deploys
    # repeat for each key: HOST, PORT, RUN_WORKERS, RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET,
-   # TEST_TOOLS_KEY, TEST_PAYMENT_SECRET
+   # TEST_TOOLS_KEY, TEST_PAYMENT_SECRET, SMTP_*, NOTIFICATION_FROM, APP_URL, SESSION_TTL_DAYS
    # or: railway variable set "HOST=0.0.0.0" --service prowider-backend --skip-deploys
    ```
+
+   Create the Redis service and wire it to the backend:
+
+   ```powershell
+   railway add --database redis
+   # Read REDIS_URL from the new Redis service (it is private: redis.railway.internal:6379)
+   railway variable list --service Redis --json
+   # If the private address times out from the backend, enable a TCP proxy:
+   railway tcp-proxy create --port 6379 --service Redis
+   # Build redis://default:<REDISPASSWORD>@<proxy-domain>:<proxy-port> from the Redis
+   # service variables and the proxy endpoint, then set it on the backend:
+   railway variable set REDIS_URL --service prowider-backend --skip-deploys
+   ```
+
+   `EMAIL_RELAY_URL` and `EMAIL_RELAY_KEY` are added after the frontend is deployed (step 5).
 
 5. Deploy from the `backend/` directory. Railway uploads the directory, builds
    `backend/Dockerfile`, applies migrations, seeds the 3 services / 8 providers / allocation rules
@@ -157,11 +184,11 @@ If the push is rejected because the OAuth token lacks the `workflow` scope, eith
    (`{"total":0,"registered":0,"pending":0,"thisMonth":0}`). The first request after a long quiet
    period can take several seconds while the free instance and Neon compute wake.
 
-Optional SMTP delivery can be added later in Railway → service → **Variables** with `SMTP_USER`,
-`SMTP_PASS`, `SMTP_HOST`, `SMTP_PORT`, `NOTIFICATION_FROM` and `PROVIDER_EMAILS` (JSON such as
-`{"1":"provider1@example.com"}`). Without SMTP, notification jobs stay retryable from `/test-tools`.
-Railway's free plan blocks outbound SMTP on ports 25, 465 and 587; use a transactional email provider
-that supports HTTPS/API delivery if you need real mail.
+**Important free-plan limitation:** Railway Free/Trial/Hobby blocks outbound SMTP (ports 25, 465, 587
+and 2525), so the BullMQ worker cannot reach Gmail SMTP directly. That is why email delivery uses the
+Vercel relay below. Without `PROVIDER_EMAILS`, provider lead emails are paused (logged once) while user
+welcome/test emails still work. Do not leave `SMTP_PASS` in a committed file; keep it in Railway and
+Vercel environment variables only.
 
 ### 4. Deploy the frontend on Vercel
 
@@ -176,8 +203,16 @@ Dashboard method:
    | --- | --- |
    | `BACKEND_URL` | Railway service URL, e.g. `https://prowider-backend-production.up.railway.app` (server-to-server proxy) |
    | `SOCKET_URL` | Same Railway service URL (browser Socket.IO connection) |
+   | `SMTP_USER` | Same SMTP account as the backend |
+   | `SMTP_PASS` | Same SMTP app password |
+   | `SMTP_HOST` | `smtp.gmail.com` (or provider host) |
+   | `SMTP_PORT` | `587` or `465` |
+   | `NOTIFICATION_FROM` | From address |
+   | `EMAIL_RELAY_KEY` | New random secret (e.g. 64 hex chars) shared with the backend |
 
 4. Click **Deploy**. Vercel gives a URL such as `https://prowider-frontend.vercel.app`.
+   Test the relay route from PowerShell: a POST without `x-email-relay-key` returns `401`, and a call
+   with the key returns `400` for an invalid payload (do not put the key in a public file).
 
 `frontend/vercel.json` sets the Vercel Function region to `sin1` (Singapore) so the server-side proxy
 runs next to the Singapore Railway backend. Change `regions` in that file if your Railway service is in
@@ -190,10 +225,30 @@ cd frontend
 vercel link --yes --project prowider-frontend
 vercel env add BACKEND_URL production
 vercel env add SOCKET_URL production
+vercel env add SMTP_USER production
+vercel env add SMTP_PASS production
+vercel env add SMTP_HOST production
+vercel env add SMTP_PORT production
+vercel env add NOTIFICATION_FROM production
+vercel env add EMAIL_RELAY_KEY production
 vercel --prod
 ```
 
-### 5. Verify the public deployment
+### 5. Connect the BullMQ worker to the Vercel relay
+
+Now that the frontend is live, set these two backend variables and redeploy so the BullMQ worker uses
+the HTTPS relay instead of blocked SMTP ports:
+
+```powershell
+railway variable set EMAIL_RELAY_URL=https://<FRONTEND>/api/email-relay --service prowider-backend --skip-deploys
+railway variable set EMAIL_RELAY_KEY --stdin --service prowider-backend --skip-deploys
+railway up --service prowider-backend --ci   # rebuild/redeploy so the new env applies
+```
+
+`EMAIL_RELAY_URL` must be the exact production URL ending in `/api/email-relay`, and `EMAIL_RELAY_KEY`
+must match the Vercel value. The backend logs `BullMQ email worker started` after redeploy.
+
+### 6. Verify the public deployment
 
 Replace `<FRONTEND>` with the Vercel URL and `<TEST_TOOLS_KEY>` with the Railway secret:
 
@@ -208,11 +263,21 @@ curl.exe -H "x-test-tools-key: <TEST_TOOLS_KEY>" https://<FRONTEND>/api/test-too
 
 Then in a browser:
 
-1. `/request-service` — submit a lead and confirm it appears on `/dashboard` without refreshing.
-2. `/dashboard` — confirm 8 providers, quota counters and lead search/filter/pagination.
-3. `/test-tools` — unlock with `TEST_TOOLS_KEY`, generate 10 leads, run a payment simulation and a
+1. `/register` — create an account; the account page should show the profile and the welcome email in
+   **Email delivery history**. The status moves from `QUEUED` to `SENT` once the BullMQ worker delivers
+   it through the Vercel relay.
+2. `/account` — click **Send test email** and confirm another `SENT` row appears. Use **Retry** on a
+   failed email to requeue it. Sign out and confirm `/account` redirects to `/login`; sign in again to
+   confirm the session cookie works.
+3. `/request-service` — submit a lead and confirm it appears on `/dashboard` without refreshing.
+4. `/dashboard` — confirm 8 providers, quota counters and lead search/filter/pagination.
+5. `/test-tools` — unlock with `TEST_TOOLS_KEY`, generate 10 leads, run a payment simulation and a
    duplicate callback, and retry notifications.
-4. `/dashboard` — click **Subscribe / Renew** on a provider and complete a Razorpay TEST payment.
+6. `/dashboard` — click **Subscribe / Renew** on a provider and complete a Razorpay TEST payment.
+
+Auth cookies are `HttpOnly`, `SameSite=Lax` and `Secure` in production (`NODE_ENV=production` in the
+Docker image). The cookie is issued on the Vercel origin because the browser calls `/api/auth/*` through
+the Next.js proxy, which forwards `Set-Cookie` from Railway.
 
 ### Free-tier limitations
 
@@ -221,12 +286,21 @@ Then in a browser:
   without outbound traffic. The allocation and notification loops run every 60 seconds and query
   PostgreSQL, which produces outbound traffic and normally keeps the service active, but it also
   consumes the monthly credit; if the credit runs out the service stops until the next cycle. Do not
-  scale to multiple replicas with `RUN_WORKERS=true`; use separate worker services instead.
+  scale to multiple replicas with `RUN_WORKERS=true`; use separate worker services instead. Outbound
+  SMTP is disabled on Free/Trial/Hobby plans (Pro only), which is why the Vercel HTTPS relay is used.
+- **Railway Redis:** the free Redis service sleeps when idle; the first BullMQ operation after a long
+  lull may take a few seconds. Using a TCP proxy (`railway tcp-proxy`) is a reliable fallback if the
+  private `redis.railway.internal` address times out from the backend.
 - **Neon Free:** 1 GB storage, 100 compute hours per project per month, scale-to-zero after 5
   minutes. The first database query after idling may take a moment. A Neon project on PostgreSQL 18
   works with the included Prisma version; migrations run automatically on container start.
 - **Vercel Hobby:** intended for personal, non-commercial projects; serverless functions can cold
-  start, so the first API request after a quiet period may be slower.
+  start, so the first API request after a quiet period may be slower. The `sin1` function region is
+  used for both the API proxy and the SMTP relay; Vercel allows outbound ports 465/587 for Functions.
+- **Gmail SMTP:** use a 16-character Google App Password (2-Step Verification required), not the
+  normal account password. Google may rate-limit unusual automated sending; for heavier production
+  mail use a transactional email API. The relay route is protected by `EMAIL_RELAY_KEY` and always
+  sends from the server-configured `NOTIFICATION_FROM`/`SMTP_USER` address.
 - **Cold starts:** A sleeping Railway service or Vercel function can make the first request take a
   few seconds. Keep the Railway service active (the worker loops do this) or send periodic `/health`
   requests from an uptime monitor.
@@ -319,7 +393,15 @@ Set:
 - `POSTGRES_PASSWORD` — long URL-safe password
 - `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` — Razorpay TEST keys
 - `TEST_TOOLS_KEY`, `TEST_PAYMENT_SECRET` — two different long random values
-- SMTP values only if you want real provider emails
+- `SMTP_USER`, `SMTP_PASS`, `SMTP_HOST`, `SMTP_PORT`, `NOTIFICATION_FROM` — SMTP account used by the
+  BullMQ email worker for welcome/test account emails and provider notifications (Gmail: use a
+  16-character App Password)
+- `APP_URL=https://<DOMAIN>` — links in account emails
+- `PROVIDER_EMAILS` — optional JSON mapping such as `{"1":"provider1@example.com"}` for provider lead
+  emails; leave blank to pause only provider lead emails
+
+Redis is included in `docker-compose.prod.yml` as a private `redis` service (`REDIS_URL=redis://redis:6379`)
+and does not need to be configured in `deploy/env.production`.
 
 Generate secrets on Linux: `openssl rand -hex 32`. On Windows PowerShell:
 
@@ -418,6 +500,22 @@ Option A (Railway) instead; the application configuration is identical.
   or `wss://<DOMAIN>/socket.io/`). Check the browser console and the backend logs.
 - **Payment order creation fails:** confirm `RAZORPAY_KEY_ID` starts with `rzp_test_` and the secret
   matches the same Razorpay TEST account, and that the variables are set on the deployed service.
-- **Notification worker logs SMTP warnings:** expected when SMTP is not configured. Jobs stay
-  retryable from `/test-tools`; configure SMTP to deliver real email (Railway free blocks outbound
-  SMTP ports 25/465/587).
+- **Email job logs `Connection timeout`:** on Railway Free/Trial/Hobby, outbound SMTP is blocked. Keep
+  the Vercel `/api/email-relay` route deployed with SMTP variables and set both `EMAIL_RELAY_URL` and
+  `EMAIL_RELAY_KEY` on the Railway backend, then redeploy (`railway up`, not just `railway redeploy`,
+  after code changes). Check `railway logs` for `Email job completed`.
+- **Email stuck in `QUEUED`:** the BullMQ worker is not consuming the queue. Check `railway logs` for
+  `BullMQ email worker started` and Redis errors. If `redis.railway.internal` times out, create a TCP
+  proxy (`railway tcp-proxy create --port 6379 --service Redis`) and update the backend `REDIS_URL` to
+  `redis://default:<REDISPASSWORD>@<proxy-domain>:<proxy-port>`. Also confirm `RUN_WORKERS=true`.
+- **`Provider lead emails paused` log:** `PROVIDER_EMAILS` is empty or SMTP is missing; user welcome and
+  test emails still use `SMTP_USER`/`SMTP_PASS`. Set `PROVIDER_EMAILS` JSON to enable provider lead mail.
+- **`/api/email-relay` returns 401/503:** the request's `x-email-relay-key` does not match Vercel's
+  `EMAIL_RELAY_KEY`, or SMTP variables are missing on the Vercel project. The relay sends from
+  `NOTIFICATION_FROM`/`SMTP_USER` only and rejects arbitrary senders/payloads.
+- **`/account` redirects to `/login` after signing in:** confirm the Next.js proxy forwards `Cookie` and
+  `Set-Cookie` (it does in this repo) and that the cookie is not blocked. On HTTPS origins the backend
+  sets `Secure` because `NODE_ENV=production`; local dev over `http://localhost` does not.
+- **Gmail rejects the password:** use a Google App Password (16 lowercase letters) with 2-Step
+  Verification enabled; a normal account password will fail. Set `SMTP_HOST=smtp.gmail.com` and
+  `SMTP_PORT=587` (or `465`).

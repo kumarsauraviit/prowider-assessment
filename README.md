@@ -4,7 +4,9 @@ A full-stack implementation of the Prowider internship assignment. Customers sub
 the backend automatically distributes each lead to exactly three eligible providers using persisted
 allocation rules and monthly quotas, and provider dashboards update in real time. Subscriptions use
 Razorpay TEST Checkout verification or protected payment simulations, and a protected test panel exercises
-lead generation, payments, retries and quotas.
+lead generation, payments, retries and quotas. Basic email/password accounts are stored in PostgreSQL with
+database-backed sessions, and account and provider emails are delivered by a BullMQ background worker
+using Redis and the configured SMTP account.
 
 ## Live deployment
 
@@ -15,8 +17,11 @@ lead generation, payments, retries and quotas.
 | **GitHub repository** | <https://github.com/kumarsauraviit/prowider-assessment> |
 
 The public demo runs on free-tier managed services: Next.js on **Vercel**, the API + Socket.IO +
-in-process workers in a Docker container on **Railway**, and PostgreSQL on **Neon**. Deployment steps
-are in [`DEPLOYMENT.md`](DEPLOYMENT.md#option-a--free-tier-managed-deployment-vercel--railway--neon).
+in-process workers in a Docker container on **Railway**, PostgreSQL on **Neon**, and Redis on **Railway**
+for BullMQ email jobs. Because Railway's free plan blocks outbound SMTP, the BullMQ worker delivers mail
+through the protected `/api/email-relay` route on Vercel, which sends over the configured SMTP account
+(Vercel allows ports 465/587). Deployment steps are in
+[`DEPLOYMENT.md`](DEPLOYMENT.md#option-a--free-tier-managed-deployment-vercel--railway--neon).
 
 ## Tech stack
 
@@ -25,9 +30,11 @@ are in [`DEPLOYMENT.md`](DEPLOYMENT.md#option-a--free-tier-managed-deployment-ve
 | Frontend | Next.js 16 (App Router), React 19, TypeScript, custom responsive CSS, Socket.IO client |
 | Backend | Node.js 24, TypeScript, built-in HTTP server, `tsx` runtime |
 | Database | PostgreSQL 17 with Prisma ORM and SQL migrations |
+| Authentication | Email/password accounts, `scrypt` password hashes, PostgreSQL-backed sessions, HttpOnly cookie |
+| Queue / email | Redis + BullMQ email worker, Nodemailer SMTP (direct or through the Vercel HTTPS relay when SMTP egress is blocked) |
 | Real-time | Socket.IO over WebSocket, backed by PostgreSQL `LISTEN` / `NOTIFY` |
 | Payments | Razorpay TEST Standard Checkout (server-side order + signature verification) |
-| Notifications | Nodemailer SMTP worker with persisted retryable jobs |
+| Notifications | Persisted notification/email logs with BullMQ retries |
 | Deployment | Vercel (frontend) + Railway (backend) + Neon (PostgreSQL) free tier; Dockerfiles, `docker-compose.yml` and `docker-compose.prod.yml` for local/VPS use |
 
 ## Features
@@ -42,8 +49,17 @@ are in [`DEPLOYMENT.md`](DEPLOYMENT.md#option-a--free-tier-managed-deployment-ve
 - **Provider dashboard (`/dashboard`)** – all eight providers with services, monthly quota, total leads
   received, used/remaining quota, and a lead list showing customer, mobile, city, service, description and
   date received. Each provider section supports lead search, service filtering and pagination.
-- **Real-time updates** – Socket.IO pushes committed allocation, pending and provider-update events to the
+- **Real-time updates** - Socket.IO pushes committed allocation, pending and provider-update events to the
   dashboard without a browser refresh, including quota counters and lead rows.
+- **Basic authentication (`/register`, `/login`, `/account`)** - email/password accounts stored in the
+  PostgreSQL `User` table. Passwords are hashed with `scrypt`; login creates a random session token stored
+  as a SHA-256 hash in `Session` and sent to the browser as an `HttpOnly`, `SameSite=Lax` cookie. The
+  `/account` page shows the signed-in profile and redirects unauthenticated visitors to `/login`.
+- **BullMQ email service** - registration writes a welcome `EmailLog` row and enqueues it in Redis via
+  BullMQ; `/account` can queue a test email and list delivery history/status. A BullMQ worker (started by
+  the notification worker or inside the API when `RUN_WORKERS=true`) delivers jobs with retries and
+  exponential backoff, then updates `EmailLog` / `Notification` rows. Failed account emails can be retried
+  from `/account`.
 - **Subscription and payment confirmation** – pending payment creation, Razorpay TEST Checkout order,
   HMAC signature validation, captured-payment verification, idempotent activation, quota reset to 10,
   failed-payment handling and payment event history.
@@ -77,11 +93,15 @@ are in [`DEPLOYMENT.md`](DEPLOYMENT.md#option-a--free-tier-managed-deployment-ve
 │  │  │  ├─ payment-verification.ts  # Checkout HMAC + Razorpay captured check
 │  │  │  ├─ payment-results.ts  # Idempotent transactional payment state transition
 │  │  │  ├─ payment-simulation.ts    # Protected signature simulation + payment history
-│  │  │  ├─ notifications.ts    # SMTP delivery, retry, listing
+│  │  │  ├─ auth.ts             # Password hashing, sessions, cookie helpers
+│  │  │  ├─ email-config.ts     # SMTP config + direct/relay delivery helper
+│  │  │  ├─ email-queue.ts      # BullMQ queue/worker, EmailLog history, retries
+│  │  │  ├─ notifications.ts    # Provider notification queue + polling fallback
 │  │  │  └─ retry-pending.ts    # Retry pending allocations
 │  │  ├─ workers/
 │  │  │  ├─ allocation.ts       # Periodic pending-allocation retry
-│  │  │  └─ notifications.ts    # Periodic notification delivery
+│  │  │  ├─ notifications.ts    # Starts notification poller + BullMQ email worker
+│  │  │  └─ loops.ts            # Shared worker loops for standalone/API worker mode
 │  │  └─ db.ts
 │  ├─ tests/                    # Isolated integration tests + runner
 │  ├─ Dockerfile
@@ -92,7 +112,9 @@ are in [`DEPLOYMENT.md`](DEPLOYMENT.md#option-a--free-tier-managed-deployment-ve
 │  │  ├─ dashboard/page.tsx     # /dashboard provider dashboard
 │  │  ├─ request-service/page.tsx
 │  │  ├─ test-tools/page.tsx    # Key-gated test panel
-│  │  ├─ api/[...path]/route.ts # Runtime proxy to the backend API
+│  │  ├─ login/page.tsx, register/page.tsx, account/page.tsx
+│  │  ├─ api/[...path]/route.ts # Runtime proxy to the backend API (forwards cookies)
+│  │  ├─ api/email-relay/route.ts # Protected SMTP relay for the BullMQ worker
 │  │  ├─ config/route.ts        # Runtime Socket.IO URL for the browser
 │  │  ├─ page.tsx, layout.tsx, globals.css
 │  ├─ components/               # ProviderSection, TestToolsPanel, Nav
@@ -116,6 +138,7 @@ are in [`DEPLOYMENT.md`](DEPLOYMENT.md#option-a--free-tier-managed-deployment-ve
 
 - Node.js 24+ and npm
 - PostgreSQL 17 (local installation, a hosted database, or Docker)
+- Redis 7+ for BullMQ email jobs (for example `docker run -d --name prowider-redis -p 6379:6379 redis:7-alpine`)
 
 ### 1. Database
 
@@ -170,6 +193,8 @@ Open:
 - Dashboard: <http://localhost:3000/dashboard>
 - Customer enquiry form: <http://localhost:3000/request-service>
 - Protected test tools: <http://localhost:3000/test-tools>
+- Sign in / create account: <http://localhost:3000/login> and <http://localhost:3000/register>
+- Account and email history: <http://localhost:3000/account>
 - Landing page: <http://localhost:3000>
 
 The Next.js server proxies `/api/*` to `BACKEND_URL` (default `http://127.0.0.1:5000`) and exposes
@@ -185,10 +210,15 @@ The Next.js server proxies `/api/*` to `BACKEND_URL` (default `http://127.0.0.1:
 | `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` | For live Checkout | Razorpay TEST mode keys. Only the key ID is sent to the browser |
 | `TEST_TOOLS_KEY` | Yes for test tools | Shared key required in the `x-test-tools-key` header on every `/api/test-tools/*` request; also unlocks `/test-tools` in the UI |
 | `TEST_PAYMENT_SECRET` | Yes for payment simulation | Shared HMAC secret used by simulated payment callbacks |
-| `SMTP_USER`, `SMTP_PASS`, `PROVIDER_EMAILS` | Optional | SMTP delivery for provider notifications. `PROVIDER_EMAILS` is a JSON object such as `{"1":"provider1@example.com"}` |
+| `REDIS_URL` | Yes for BullMQ | Redis connection used by the email queue and worker, e.g. `redis://127.0.0.1:6379`. Without it, user emails stay `PENDING` and provider notifications use the direct polling fallback |
+| `SMTP_USER`, `SMTP_PASS` | Yes for email | SMTP account used by welcome/test emails and provider notifications. For Gmail use a 16-character App Password |
 | `SMTP_HOST`, `SMTP_PORT`, `NOTIFICATION_FROM` | Optional | Defaults: `smtp.gmail.com`, `587`, `SMTP_USER` |
+| `PROVIDER_EMAILS` | Optional | JSON providerId → email mapping, e.g. `{"1":"provider1@example.com"}`. Leave empty to pause provider lead emails while user account emails still work |
+| `EMAIL_RELAY_URL`, `EMAIL_RELAY_KEY` | Optional | When both are set, the BullMQ worker posts mail to this HTTPS relay instead of opening SMTP connections (used on Railway Free, where outbound SMTP is blocked) |
+| `APP_URL` | Optional | Public frontend origin used in account email links, e.g. `https://prowider-frontend.vercel.app` |
+| `SESSION_TTL_DAYS` | Optional | Login session lifetime in days (default `7`, maximum `90`) |
 | `HOST`, `PORT` | Optional | API bind host/port. Defaults: `127.0.0.1`, `5000` |
-| `RUN_WORKERS` | Optional | Set to `true` to run the allocation and notification loops inside the API process (used by the Railway/Render single-service deployments); keep unset/false when running separate workers |
+| `RUN_WORKERS` | Optional | Set to `true` to run the allocation loop, notification poller and BullMQ email worker inside the API process (used by the Railway single-service deployment); keep unset/false when running separate workers |
 
 **`frontend/.env` (or process environment)**
 
@@ -196,6 +226,8 @@ The Next.js server proxies `/api/*` to `BACKEND_URL` (default `http://127.0.0.1:
 | --- | --- | --- |
 | `BACKEND_URL` | `http://127.0.0.1:5000` | Backend URL used by the Next.js server-side API proxy |
 | `SOCKET_URL` | `http://127.0.0.1:5000` | Socket.IO URL returned to the browser |
+| `SMTP_USER`, `SMTP_PASS`, `SMTP_HOST`, `SMTP_PORT`, `NOTIFICATION_FROM` | — | Only needed for the `/api/email-relay` route in production (Vercel), where the BullMQ worker on Railway cannot reach SMTP ports |
+| `EMAIL_RELAY_KEY` | — | Shared secret required in the `x-email-relay-key` header on `/api/email-relay`; must match the backend's `EMAIL_RELAY_KEY` |
 
 The workspace's local `backend/.env` uses `TEST_TOOLS_KEY=prowider-local-test-tools-key`; change all
 test keys before deployment. Docker Compose defaults to `change_me_test_tools_key` when
@@ -218,7 +250,14 @@ test keys before deployment. Docker Compose defaults to `change_me_test_tools_ke
 
 ## Pages
 
-- **`/request-service`** – public enquiry form. All fields are required and validated on the client and
+- **`/register`** - creates a `User` (`name`, unique lowercase `email`, `scrypt` password hash), starts a
+  session, sets the `prowider_session` cookie, and queues a welcome email through BullMQ.
+- **`/login`** - verifies email/password and starts a new database-backed session. **Sign out** in the
+  sidebar or `/account` deletes the session and clears the cookie.
+- **`/account`** - protected account page (redirects to `/login` when unauthenticated). Shows profile
+  details, a **Send test email** button and email delivery history with status, attempts, retry button for
+  failed emails, and last error.
+- **`/request-service`** - public enquiry form. All fields are required and validated on the client and
   server. A successful response shows the enquiry ID, status (`Registered` or `Pending` with reason) and a
   link to the live dashboard. Duplicate mobile + service shows an error.
 - **`/dashboard`** – summary stats and all provider sections. Each section shows name, services, active and
@@ -235,6 +274,22 @@ test keys before deployment. Docker Compose defaults to `change_me_test_tools_ke
 
 All request and response bodies are JSON. Unless noted, errors return `{ "error": "message" }` with a 4xx
 or 503 status.
+
+### Authentication and account endpoints
+
+Authentication uses the `prowider_session` HttpOnly cookie. Send it as `Cookie` on account requests; the
+Next.js `/api/*` proxy forwards request cookies and response `Set-Cookie` headers. Passwords are hashed
+with `scrypt` and never returned in responses.
+
+| Method & path | Description |
+| --- | --- |
+| `POST /api/auth/register` | Body: `{ "name", "email", "password" }`. Validates name, email format and password length (8–200), lowercases email, creates the `User` plus session cookie and queues a welcome `EmailLog` job. Returns `201` with `{ user, message, emailQueued }`, or `409 EMAIL_EXISTS` / `400`. |
+| `POST /api/auth/login` | Body: `{ "email", "password" }`. Creates a new session cookie. Returns `200` with `{ user }`, `401 INVALID_CREDENTIALS` or `400`. |
+| `POST /api/auth/logout` | Deletes the current session row and returns `200 { "ok": true }` with a clearing cookie. |
+| `GET /api/auth/me` | Returns `200 { "user": { id, name, email, role, createdAt } }` for the current session, otherwise `401`. |
+| `GET /api/account/emails` | Authenticated. Returns the latest 25 account `EmailLog` entries with `status` (`PENDING` / `QUEUED` / `SENT` / `FAILED`), `attempts`, `lastError`, `sentAt`, `createdAt`. |
+| `POST /api/account/test-email` | Authenticated. Queues a test email to the signed-in user's email through BullMQ (`202 { queued, email, message }`). Returns `503` if SMTP is not configured. |
+| `POST /api/account/emails/:id/retry` | Authenticated. Resets a failed/pending email for this user to `PENDING`, queues it again on BullMQ and returns `202 { queued, message }`. Another user's email returns `404`. |
 
 ### Public endpoints
 
@@ -328,7 +383,15 @@ Models in `backend/prisma/schema.prisma`:
   event ID), `paymentId`, `status` (`SUCCESS` / `FAILED`), `createdAt`. The primary key on `id` is the
   core duplicate-event guard.
 - **`Notification`** – delivery job for an assignment: `assignmentId` unique, `status`
-  (`PENDING` / `SENT` / `FAILED`), `attempts`, `lastError`.
+  (`PENDING` / `QUEUED` / `SENT` / `FAILED`), `attempts`, `lastError`, `queuedAt` (set when claimed for
+  BullMQ delivery and cleared on completion/failure).
+- **`User`** – account record: `id`, `name`, unique `email`, `passwordHash` (scrypt salt + hash), `role`
+  (default `USER`), timestamps; relations to `Session` and `EmailLog`.
+- **`Session`** – database-backed login session: `id`, unique `tokenHash` (SHA-256 of the random cookie
+  token; the raw token is never stored), `userId`, `expiresAt`, `createdAt`; cascades on user delete.
+- **`EmailLog`** – user email job/history: `id`, optional `userId`, `to`, `subject`, `template`
+  (`welcome` / `test`), `status` (`PENDING` / `QUEUED` / `SENT` / `FAILED`), `attempts`, `lastError`,
+  `sentAt`, timestamps.
 
 Migrations live in `backend/prisma/migrations/` and are applied with `prisma migrate deploy`; seeding is
 idempotent (`upsert`) so data remains intact across restarts.
@@ -410,17 +473,41 @@ The test tools API is disabled without `TEST_TOOLS_KEY` and rejects ordinary vis
 UI only unlocks after the key is validated against the API. Payment events and records are visible in
 the test panel's **Payment event history** table and via `GET /api/test-tools/payments`.
 
-## Notification failure recovery
+## Email delivery with BullMQ and notification recovery
 
 Each assignment receives a `Notification` row (`PENDING`) in the same transaction as the assignment.
-The notification worker (`src/workers/notifications.ts`) sends pending/failed jobs over SMTP, records
-`attempts` and `lastError` on failure, marks successful deliveries `SENT`, and retries failed jobs on
-later runs while attempts are below 5. Failed jobs can be requeued from `/test-tools` or via
-`POST /api/test-tools/notifications/retry`; retrying only updates notification delivery fields and never
-creates assignments, modifies quotas or duplicates leads. A stable `Message-ID` per notification is
-included. SMTP delivery and database commits cannot be fully atomic; a crash after SMTP acceptance can
-cause a duplicate email, which requires a delivery provider with idempotency support for guaranteed
-deduplication.
+The notification loop (`src/workers/loops.ts`, started by `src/workers/notifications.ts` or inside the API
+when `RUN_WORKERS=true`) polls pending/failed notifications every 60 seconds:
+
+1. When `REDIS_URL` is configured, each eligible row is claimed atomically (`status = QUEUED`,
+   `queuedAt = now`) and added to the BullMQ queue `prowider-emails`. Rows left `QUEUED` for more than
+   ten minutes (for example after a worker crash) are reset to `PENDING` and reclaimed.
+2. The BullMQ worker (`EmailQueue`/`Worker` in `src/services/email-queue.ts`, concurrency 2) sends the
+   email and updates the row: `SENT` with `attempts + 1` on success, or `FAILED` with `lastError` and
+   `attempts + 1` before throwing so BullMQ retries (5 attempts, exponential backoff from 10 seconds).
+   Missing provider addresses (`PROVIDER_EMAILS`) and SMTP errors are recorded; once attempts reach 5 the
+   notification stays failed until requeued.
+3. Failed notifications can be requeued from `/test-tools` or via
+   `POST /api/test-tools/notifications/retry`; retrying resets only delivery fields and never creates
+   assignments, modifies quotas or duplicates leads.
+4. Without `REDIS_URL` (local development or isolated tests) the same loop uses the original direct
+   SMTP path as a fallback.
+
+**Account emails.** Registration and `/account` create an `EmailLog` row first, then enqueue a BullMQ job
+with a stable job ID `email-<logId>`. The worker processes `user-welcome` and `user-test` jobs, updates
+the log to `SENT`/`FAILED`, and allows retrying failed logs via `POST /api/account/emails/:id/retry`.
+Rows left `PENDING` during a Redis outage are re-enqueued by the notification loop's
+`flushPendingEmailLogs()` pass. A stable `Message-ID` is included per job.
+
+**Delivery path on free-tier hosting.** Railway Free blocks outbound SMTP ports (25/465/587/2525), so the
+production BullMQ worker does not open SMTP directly. When `EMAIL_RELAY_URL` and `EMAIL_RELAY_KEY` are
+set on the backend, `deliverMail()` posts the message over HTTPS to the frontend's
+`/api/email-relay` route on Vercel (protected by `x-email-relay-key`, always sends from the configured
+`NOTIFICATION_FROM`/`SMTP_USER`, and validates the payload). Vercel Functions allow outbound ports
+465/587, so that route sends through the provided SMTP account using Nodemailer. Local development,
+tests and the Docker Compose/VPS deployment use direct SMTP to the configured host. SMTP delivery and
+database commits cannot be fully atomic; a crash after SMTP acceptance can cause a duplicate email,
+which requires a delivery provider with idempotency support for guaranteed deduplication.
 
 ## Testing
 
@@ -432,12 +519,16 @@ node tests/run-realtime.mjs
 ```
 
 The isolated test runner requires a local PostgreSQL reachable from `DATABASE_URL` (it refuses remote
-hosts), creates a uniquely named temporary database, applies all 8 migrations, seeds it, starts an API
-server on port 5501, runs the test files, and drops the temporary database. Tests cover:
+hosts), creates a uniquely named temporary database, applies all 9 migrations, seeds it, starts an API
+server on port 5501 with SMTP and Redis disabled, runs the test files, and drops the temporary database.
+BullMQ/SMTP delivery was additionally verified against a local Redis + Mailpit SMTP capture server and
+against the deployed Vercel relay with the real SMTP account. Tests cover:
 
 - `tests/payment-verification.ts` – HMAC signature helper with valid/tampered/malformed signatures
 - `tests/subscriptions.ts` – pending subscription creation, verification input validation, webhook route
   absence (`404`)
+- `tests/auth.ts` – registration, password hashing, duplicate/validation errors, session cookies,
+  login/logout, authenticated email history and session deletion
 - `tests/realtime.ts` – Socket.IO provider/admin routing, pending allocation and retry, concurrent
   submissions, reconnect data recovery
 - `tests/test-panel.ts` – simultaneous batches of 1, 10 and 20 leads: three distinct assignments for
@@ -467,9 +558,13 @@ The live demo uses this no-server deployment:
 - **Frontend** on Vercel (root directory `frontend`), with `BACKEND_URL` and `SOCKET_URL` pointing to
   the Railway service
 - **Backend + Socket.IO + in-process workers** on Railway Free: Docker image from `backend/Dockerfile`
-  with `RUN_WORKERS=true`; the container runs `prisma migrate deploy`, the idempotent seed and the API
-  on startup
+  with `RUN_WORKERS=true`; the container runs `prisma migrate deploy`, the idempotent seed, the API,
+  the worker loops and the BullMQ email worker on startup
 - **PostgreSQL** on Neon Free (direct, non-pooled connection string)
+- **Redis** on Railway Free (used by BullMQ; the backend's `REDIS_URL` uses the Redis TCP proxy/private
+  address)
+- **SMTP egress**: Vercel `/api/email-relay` with `EMAIL_RELAY_KEY` and SMTP variables, called by the
+  BullMQ worker through `EMAIL_RELAY_URL`/`EMAIL_RELAY_KEY`
 
 Step-by-step account setup, Railway CLI commands, environment variables and verification are in
 [`DEPLOYMENT.md`](DEPLOYMENT.md#option-a--free-tier-managed-deployment-vercel--railway--neon).
@@ -524,12 +619,16 @@ behind TLS), while `BACKEND_URL` is the server-to-server URL used by the Next.js
   Set `DATABASE_URL`, then run `npx prisma migrate deploy` and seed with
   `node node_modules/tsx/dist/cli.mjs prisma/seed.ts` (or the compose startup command).
 - **Backend**: deploy `backend/Dockerfile` or run `npm ci && npx prisma generate && npm start` on Node 24
-  with `HOST=0.0.0.0`, `PORT`, database, Razorpay, test-tools and optional SMTP variables. Ensure
-  WebSocket traffic to `/socket.io/` is supported by the host/proxy. Run both workers alongside the API.
+  with `HOST=0.0.0.0`, `PORT`, database, Razorpay, test-tools, Redis (`REDIS_URL`), session settings and
+  SMTP variables. Ensure WebSocket traffic to `/socket.io/` is supported by the host/proxy. Run both
+  workers (the notification worker also starts the BullMQ email worker) alongside the API, or set
+  `RUN_WORKERS=true` on a single-service host. Hosts that block outbound SMTP should also set
+  `EMAIL_RELAY_URL`/`EMAIL_RELAY_KEY` pointing at the Vercel `/api/email-relay` route.
 - **Frontend**: deploy `frontend/Dockerfile` (or `npm ci && npm run build && npm start` on Node 24) with
   runtime env `BACKEND_URL` pointing to the backend and `SOCKET_URL` pointing to the browser-reachable
-  backend origin. The Next.js app uses the App Router and proxies `/api/*` so the browser talks to the
-  same origin for REST calls.
+  backend origin. The Next.js app uses the App Router and proxies `/api/*` (including cookies for auth) so
+  the browser talks to the same origin for REST calls. The `/api/email-relay` route uses SMTP variables
+  and `EMAIL_RELAY_KEY` only when acting as the mail egress relay for the backend.
 - **Security notes**: the dashboard is intentionally a public common testing dashboard as specified in
   the assignment; `/test-tools` actions are protected by the shared key check on the server. Replace all
   example keys before publishing. The Razorpay secret and SMTP credentials must only be set as server
@@ -556,5 +655,7 @@ behind TLS), while `BACKEND_URL` is the server-to-server URL used by the Next.js
 | Testing functionality protected | `TEST_TOOLS_KEY` required on `/api/test-tools/*` and key gate on `/test-tools` |
 | 20 simultaneous leads reliability | Serializable transactions, row locks, unique keys, retry logic + isolated tests |
 | Notification failure record + safe retry | `Notification` jobs + notification worker + test-tools retry |
+| Basic authentication and user database | `User`, `Session`, `EmailLog` models; `/register`, `/login`, `/account`; `/api/auth/*` endpoints |
+| BullMQ background email worker | Redis queue `prowider-emails`; `src/services/email-queue.ts`; SMTP direct or Vercel HTTPS relay when SMTP egress is blocked |
 | `/test-tools` panel features | `frontend/components/TestToolsPanel.tsx` |
 | Installation, API docs, DB design, allocation/concurrency, webhook security/duplicate explanations | this README |

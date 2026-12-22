@@ -36,6 +36,17 @@ try {
     TEST_API_URL: 'http://127.0.0.1:5501',
     TEST_TOOLS_KEY: 'isolated-test-tools-key',
     TEST_PAYMENT_SECRET: 'isolated-test-payment-secret',
+    // Isolated tests never send real email and do not require a Redis server.
+    // Email/BullMQ delivery is verified separately against the deployed stack.
+    SMTP_USER: '',
+    SMTP_PASS: '',
+    SMTP_HOST: '',
+    SMTP_PORT: '',
+    NOTIFICATION_FROM: '',
+    PROVIDER_EMAILS: '',
+    REDIS_URL: '',
+    APP_URL: 'http://127.0.0.1:3000',
+    SESSION_TTL_DAYS: '7',
   };
   const run = (args) => execFileSync(process.execPath, args, { env, stdio: 'inherit' });
   run(['node_modules/prisma/build/index.js', 'migrate', 'deploy']);
@@ -57,6 +68,7 @@ try {
 
   run(['node_modules/tsx/dist/cli.mjs', 'tests/payment-verification.ts']);
   run(['node_modules/tsx/dist/cli.mjs', 'tests/subscriptions.ts']);
+  run(['node_modules/tsx/dist/cli.mjs', 'tests/auth.ts']);
   run(['node_modules/tsx/dist/cli.mjs', 'tests/realtime.ts']);
   run(['node_modules/tsx/dist/cli.mjs', 'tests/test-panel.ts']);
   run(['node_modules/tsx/dist/cli.mjs', 'tests/test-tools.ts']);

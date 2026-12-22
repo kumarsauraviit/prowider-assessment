@@ -3,7 +3,7 @@ import { NextResponse, type NextRequest } from 'next/server';
 export const dynamic = 'force-dynamic';
 
 const BACKEND_URL = () => process.env.BACKEND_URL ?? 'http://127.0.0.1:5000';
-const FORWARDED_HEADERS = ['content-type', 'accept', 'x-test-tools-key'];
+const FORWARDED_HEADERS = ['content-type', 'accept', 'x-test-tools-key', 'cookie'];
 
 async function proxy(
   request: NextRequest,
@@ -27,6 +27,13 @@ async function proxy(
     const responseHeaders = new Headers();
     responseHeaders.set('content-type', upstream.headers.get('content-type') ?? 'application/json');
     responseHeaders.set('cache-control', 'no-store');
+    const headerBag = upstream.headers as Headers & { getSetCookie?: () => string[] };
+    const setCookies = headerBag.getSetCookie
+      ? headerBag.getSetCookie()
+      : (upstream.headers.get('set-cookie') ? [upstream.headers.get('set-cookie') as string] : []);
+    for (const cookie of setCookies) {
+      responseHeaders.append('set-cookie', cookie);
+    }
     return new NextResponse(await upstream.arrayBuffer(), {
       status: upstream.status,
       headers: responseHeaders,

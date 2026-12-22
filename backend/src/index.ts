@@ -21,6 +21,22 @@ import {
   simulatePayment,
   type SimulationOutcome,
 } from "./services/payment-simulation.js";
+import {
+  AuthError,
+  clearSessionCookie,
+  createSession,
+  deleteSessionFromRequest,
+  getSessionUser,
+  loginUser,
+  registerUser,
+  sessionCookie,
+} from "./services/auth.js";
+import {
+  enqueueEmailLog,
+  listUserEmails,
+  queueUserEmail,
+} from "./services/email-queue.js";
+import { smtpConfig } from "./services/email-config.js";
 
 async function readJsonBody(
   req: import("node:http").IncomingMessage,
@@ -99,6 +115,198 @@ async function handler(
     return;
   }
   const url = new URL(req.url ?? "/", "http://127.0.0.1");
+
+  // Basic authentication: email/password accounts with database-backed sessions.
+  if (req.method === "POST" && url.pathname === "/api/auth/register") {
+    const body = await readJsonBody(req, 4096);
+    if (!body.ok) {
+      reply(body.status, { error: body.error });
+      return;
+    }
+    try {
+      const user = await registerUser({
+        name: body.value.name,
+        email: body.value.email,
+        password: body.value.password,
+      });
+      const session = await createSession(user.id);
+      res.setHeader("Set-Cookie", sessionCookie(session.token));
+      let emailQueued = false;
+      try {
+        const email = await queueUserEmail({
+          userId: user.id,
+          to: user.email,
+          name: user.name,
+          template: "welcome",
+        });
+        emailQueued = email.queued;
+      } catch (error) {
+        console.error(
+          "Welcome email queue failed",
+          error instanceof Error ? error.name : "unknown",
+        );
+      }
+      reply(201, {
+        user,
+        message: "Account created.",
+        emailQueued,
+      });
+    } catch (error) {
+      if (error instanceof AuthError) {
+        reply(error.status, { error: error.message, code: error.code });
+        return;
+      }
+      console.error("Registration failed", error instanceof Error ? error.name : "unknown");
+      reply(503, { error: "Unable to create account. Please try again." });
+    }
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/auth/login") {
+    const body = await readJsonBody(req, 4096);
+    if (!body.ok) {
+      reply(body.status, { error: body.error });
+      return;
+    }
+    try {
+      const user = await loginUser({
+        email: body.value.email,
+        password: body.value.password,
+      });
+      const session = await createSession(user.id);
+      res.setHeader("Set-Cookie", sessionCookie(session.token));
+      reply(200, { user });
+    } catch (error) {
+      if (error instanceof AuthError) {
+        reply(error.status, { error: error.message, code: error.code });
+        return;
+      }
+      console.error("Login failed", error instanceof Error ? error.name : "unknown");
+      reply(503, { error: "Unable to sign in. Please try again." });
+    }
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/auth/logout") {
+    try {
+      await deleteSessionFromRequest(req);
+    } catch (error) {
+      console.error("Logout failed", error instanceof Error ? error.name : "unknown");
+    }
+    res.setHeader("Set-Cookie", clearSessionCookie());
+    reply(200, { ok: true });
+    return;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/auth/me") {
+    try {
+      const user = await getSessionUser(req);
+      if (!user) {
+        reply(401, { error: "Not authenticated." });
+        return;
+      }
+      reply(200, { user });
+    } catch (error) {
+      console.error("Session lookup failed", error instanceof Error ? error.name : "unknown");
+      reply(503, { error: "Unable to load account." });
+    }
+    return;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/account/emails") {
+    try {
+      const user = await getSessionUser(req);
+      if (!user) {
+        reply(401, { error: "Not authenticated." });
+        return;
+      }
+      reply(200, { items: await listUserEmails(user.id) });
+    } catch (error) {
+      console.error("Account email history failed", error instanceof Error ? error.name : "unknown");
+      reply(503, { error: "Unable to load email history." });
+    }
+    return;
+  }
+
+  const retryEmail = url.pathname.match(/^\/api\/account\/emails\/([A-Za-z0-9]+)\/retry$/);
+  if (req.method === "POST" && retryEmail) {
+    try {
+      const user = await getSessionUser(req);
+      if (!user) {
+        reply(401, { error: "Not authenticated." });
+        return;
+      }
+      const log = await db.emailLog.findFirst({
+        where: { id: retryEmail[1], userId: user.id },
+        select: { id: true, status: true },
+      });
+      if (!log) {
+        reply(404, { error: "Email not found." });
+        return;
+      }
+      if (log.status === "SENT") {
+        reply(200, { queued: false, message: "This email was already delivered." });
+        return;
+      }
+      if (!smtpConfig()) {
+        reply(503, { error: "Email service is not configured on the server." });
+        return;
+      }
+      await db.emailLog.update({
+        where: { id: log.id },
+        data: { status: "PENDING", attempts: 0, lastError: null, sentAt: null },
+      });
+      const queued = await enqueueEmailLog(log.id);
+      reply(202, {
+        queued,
+        message: queued
+          ? "Email requeued for background delivery."
+          : "Email reset to pending. It will be queued when Redis is available.",
+      });
+    } catch (error) {
+      console.error("Email retry queue failed", error instanceof Error ? error.name : "unknown");
+      reply(503, { error: "Unable to retry email." });
+    }
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/account/test-email") {
+    try {
+      const user = await getSessionUser(req);
+      if (!user) {
+        reply(401, { error: "Not authenticated." });
+        return;
+      }
+      if (!smtpConfig()) {
+        reply(503, { error: "Email service is not configured on the server." });
+        return;
+      }
+      const email = await queueUserEmail({
+        userId: user.id,
+        to: user.email,
+        name: user.name,
+        template: "test",
+      });
+      reply(202, {
+        queued: email.queued,
+        email: {
+          id: email.log.id,
+          to: email.log.to,
+          subject: email.log.subject,
+          template: email.log.template,
+          status: email.log.status,
+        },
+        message: email.queued
+          ? "Test email queued for background delivery."
+          : "Email saved. It will be queued when Redis is available.",
+      });
+    } catch (error) {
+      console.error("Test email queue failed", error instanceof Error ? error.name : "unknown");
+      reply(503, { error: "Unable to queue test email." });
+    }
+    return;
+  }
+
   const paymentStatus = url.pathname.match(/^\/api\/payment\/status\/([A-Za-z0-9]+)$/);
   if (req.method === "GET" && paymentStatus) {
     try {
@@ -163,8 +371,11 @@ async function handler(
         sent: outcome.sent,
         failed: outcome.failed,
         skipped: outcome.skipped,
+        queued: outcome.queued,
         message: outcome.configured
-          ? `Requeued ${reset} failed notification(s); processed ${outcome.processed} (${outcome.sent} sent, ${outcome.failed} failed).`
+          ? outcome.queued > 0
+            ? `Requeued ${reset} failed notification(s); queued ${outcome.queued} for BullMQ email delivery.`
+            : `Requeued ${reset} failed notification(s); processed ${outcome.processed} (${outcome.sent} sent, ${outcome.failed} failed).`
           : `Requeued ${reset} failed notification(s) for the notification worker. SMTP is not configured, so delivery will wait for the worker and SMTP credentials.`,
       });
     } catch {
