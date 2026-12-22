@@ -6,6 +6,18 @@ allocation rules and monthly quotas, and provider dashboards update in real time
 Razorpay TEST Checkout verification or protected payment simulations, and a protected test panel exercises
 lead generation, payments, retries and quotas.
 
+## Live deployment
+
+| | URL |
+| --- | --- |
+| **Frontend demo** | <https://prowider-frontend.vercel.app> |
+| **Backend API / Socket.IO** | <https://prowider-backend-production.up.railway.app> |
+| **GitHub repository** | <https://github.com/kumarsauraviit/prowider-assessment> |
+
+The public demo runs on free-tier managed services: Next.js on **Vercel**, the API + Socket.IO +
+in-process workers in a Docker container on **Railway**, and PostgreSQL on **Neon**. Deployment steps
+are in [`DEPLOYMENT.md`](DEPLOYMENT.md#option-a--free-tier-managed-deployment-vercel--railway--neon).
+
 ## Tech stack
 
 | Layer | Technology |
@@ -16,7 +28,7 @@ lead generation, payments, retries and quotas.
 | Real-time | Socket.IO over WebSocket, backed by PostgreSQL `LISTEN` / `NOTIFY` |
 | Payments | Razorpay TEST Standard Checkout (server-side order + signature verification) |
 | Notifications | Nodemailer SMTP worker with persisted retryable jobs |
-| Deployment | Dockerfiles for backend/frontend and a root `docker-compose.yml` |
+| Deployment | Vercel (frontend) + Railway (backend) + Neon (PostgreSQL) free tier; Dockerfiles, `docker-compose.yml` and `docker-compose.prod.yml` for local/VPS use |
 
 ## Features
 
@@ -93,9 +105,8 @@ lead generation, payments, retries and quotas.
 │  └─ env.production.example    # Production environment template
 ├─ docker-compose.yml           # Local full stack: Postgres + API + workers + Next.js
 ├─ docker-compose.prod.yml      # Production stack with Caddy + automatic HTTPS
-├─ render.yaml                  # Render free-tier backend Blueprint
-├─ DEPLOYMENT.md                # Free-tier and VPS deployment, TLS, backups, smoke tests
-├─ .github/workflows/ci.yml     # Backend integration tests + frontend build
+├─ render.yaml                  # Optional Render Blueprint (Railway is used for the live demo)
+├─ DEPLOYMENT.md                # Free-tier (Vercel + Railway + Neon) and VPS deployment, smoke tests
 └─ README.md
 ```
 
@@ -177,7 +188,7 @@ The Next.js server proxies `/api/*` to `BACKEND_URL` (default `http://127.0.0.1:
 | `SMTP_USER`, `SMTP_PASS`, `PROVIDER_EMAILS` | Optional | SMTP delivery for provider notifications. `PROVIDER_EMAILS` is a JSON object such as `{"1":"provider1@example.com"}` |
 | `SMTP_HOST`, `SMTP_PORT`, `NOTIFICATION_FROM` | Optional | Defaults: `smtp.gmail.com`, `587`, `SMTP_USER` |
 | `HOST`, `PORT` | Optional | API bind host/port. Defaults: `127.0.0.1`, `5000` |
-| `RUN_WORKERS` | Optional | Set to `true` to run the allocation and notification loops inside the API process (used by `render.yaml`); keep unset/false when running separate workers |
+| `RUN_WORKERS` | Optional | Set to `true` to run the allocation and notification loops inside the API process (used by the Railway/Render single-service deployments); keep unset/false when running separate workers |
 
 **`frontend/.env` (or process environment)**
 
@@ -449,17 +460,21 @@ tests, viewing quotas/pending allocations/notifications, and retrying failed job
 creation (`POST /api/payment/create-order`) and Checkout verification (`POST /api/payment/verify`) were
 also exercised against Razorpay TEST mode; automated tests do not depend on a real Razorpay payment.
 
-## Free-tier managed deployment (Vercel + Render + Neon)
+## Free-tier managed deployment (Vercel + Railway + Neon)
 
-A no-server, no-credit-card deployment is supported:
+The live demo uses this no-server deployment:
 
-- **Frontend** on Vercel (root directory `frontend`)
-- **Backend + Socket.IO + in-process workers** on a Render free Docker web service, defined by
-  [`render.yaml`](render.yaml) with `RUN_WORKERS=true`
-- **PostgreSQL** on Neon free (direct, non-pooled connection string)
+- **Frontend** on Vercel (root directory `frontend`), with `BACKEND_URL` and `SOCKET_URL` pointing to
+  the Railway service
+- **Backend + Socket.IO + in-process workers** on Railway Free: Docker image from `backend/Dockerfile`
+  with `RUN_WORKERS=true`; the container runs `prisma migrate deploy`, the idempotent seed and the API
+  on startup
+- **PostgreSQL** on Neon Free (direct, non-pooled connection string)
 
-Step-by-step account setup, environment variables, uptime pinging and verification are in
-[`DEPLOYMENT.md`](DEPLOYMENT.md#option-a--free-tier-managed-deployment-vercel--render--neon).
+Step-by-step account setup, Railway CLI commands, environment variables and verification are in
+[`DEPLOYMENT.md`](DEPLOYMENT.md#option-a--free-tier-managed-deployment-vercel--railway--neon).
+`render.yaml` is kept as an optional Render Blueprint alternative (Render may require card
+verification for new accounts; Railway does not).
 
 ## Production single-host deployment
 
@@ -519,10 +534,12 @@ behind TLS), while `BACKEND_URL` is the server-to-server URL used by the Next.js
   the assignment; `/test-tools` actions are protected by the shared key check on the server. Replace all
   example keys before publishing. The Razorpay secret and SMTP credentials must only be set as server
   environment variables and never committed (`.env` files are git-ignored).
-- **Live demo URL and GitHub repository**: publishing requires the project owner's hosting account and
-  GitHub credentials/remote, which are not available inside this workspace, so the live URL and remote
-  repository creation remain manual submission steps. The application itself, Docker images/compose,
-  migrations, seed data, tests and documentation are ready for that deployment.
+- **Live demo URL and GitHub repository**: the deployed frontend is
+  <https://prowider-frontend.vercel.app>, the backend is
+  <https://prowider-backend-production.up.railway.app> and the public source repository is
+  <https://github.com/kumarsauraviit/prowider-assessment>. The deployed frontend reads the Railway
+  origin from its `BACKEND_URL` and `SOCKET_URL` environment variables; see
+  [`DEPLOYMENT.md`](DEPLOYMENT.md) for the full free-tier and VPS deployment options.
 
 ## Assignment requirement checklist
 
