@@ -1,20 +1,23 @@
-import { Queue, Worker, type Job } from 'bullmq';
-import type { EmailLog } from '@prisma/client';
-import { db } from '../db.js';
-import { deliverMail, smtpConfig } from './email-config.js';
-import { buildProviderLeadEmail, resolveProviderRecipient } from './provider-email.js';
+import { Queue, Worker, type Job } from "bullmq";
+import type { EmailLog } from "@prisma/client";
+import { db } from "../db.js";
+import { deliverMail, smtpConfig } from "./email-config.js";
+import {
+  buildProviderLeadEmail,
+  resolveProviderRecipient,
+} from "./provider-email.js";
 
-const EMAIL_QUEUE_NAME = 'prowider-emails';
+const EMAIL_QUEUE_NAME = "prowider-emails";
 
 type EmailJobData =
-  | { kind: 'user-welcome'; logId: string }
-  | { kind: 'user-test'; logId: string }
-  | { kind: 'user-enquiry-received'; logId: string }
-  | { kind: 'provider-notification'; notificationId: string };
+  | { kind: "user-welcome"; logId: string }
+  | { kind: "user-test"; logId: string }
+  | { kind: "user-enquiry-received"; logId: string }
+  | { kind: "provider-notification"; notificationId: string };
 
 const JOB_OPTIONS = {
   attempts: 5,
-  backoff: { type: 'exponential' as const, delay: 10_000 },
+  backoff: { type: "exponential" as const, delay: 10_000 },
   removeOnComplete: { count: 200 },
   removeOnFail: { count: 500 },
 };
@@ -40,7 +43,10 @@ function connectionOptions() {
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error('Redis operation timed out')), ms);
+    timer = setTimeout(
+      () => reject(new Error("Redis operation timed out")),
+      ms,
+    );
   });
   return Promise.race([promise, timeout]).finally(() => {
     if (timer) clearTimeout(timer);
@@ -56,8 +62,11 @@ function getEmailQueue(): Queue<EmailJobData> | null {
     connection,
     defaultJobOptions: JOB_OPTIONS,
   });
-  emailQueue.on('error', (error) => {
-    console.error('Email queue error', error instanceof Error ? error.message : 'unknown');
+  emailQueue.on("error", (error) => {
+    console.error(
+      "Email queue error",
+      error instanceof Error ? error.message : "unknown",
+    );
   });
   return emailQueue;
 }
@@ -72,42 +81,42 @@ export async function enqueueEmailLog(logId: string): Promise<boolean> {
       select: { id: true, template: true, status: true },
     });
     if (!log) return false;
-    if (log.status === 'SENT') return true;
+    if (log.status === "SENT") return true;
 
     const existing = await withTimeout(queue.getJob(jobId), 4_000);
     if (existing) {
       const state = await withTimeout(existing.getState(), 4_000);
-      if (state === 'failed') {
+      if (state === "failed") {
         await withTimeout(existing.remove(), 4_000);
-      } else if (state !== 'unknown' && state !== 'completed') {
+      } else if (state !== "unknown" && state !== "completed") {
         await db.emailLog.updateMany({
-          where: { id: logId, status: 'PENDING' },
-          data: { status: 'QUEUED' },
+          where: { id: logId, status: "PENDING" },
+          data: { status: "QUEUED" },
         });
         return true;
       }
     }
 
     const kind =
-      log.template === 'welcome'
-        ? 'user-welcome'
-        : log.template === 'enquiry-received'
-          ? 'user-enquiry-received'
-          : 'user-test';
+      log.template === "welcome"
+        ? "user-welcome"
+        : log.template === "enquiry-received"
+          ? "user-enquiry-received"
+          : "user-test";
     await withTimeout(
       queue.add(kind, { kind, logId } as EmailJobData, { jobId }),
       6_000,
     );
     await db.emailLog.updateMany({
-      where: { id: logId, status: 'PENDING' },
-      data: { status: 'QUEUED' },
+      where: { id: logId, status: "PENDING" },
+      data: { status: "QUEUED" },
     });
     return true;
   } catch (error) {
     console.error(
-      'Unable to enqueue email',
+      "Unable to enqueue email",
       logId,
-      error instanceof Error ? error.message : 'unknown',
+      error instanceof Error ? error.message : "unknown",
     );
     return false;
   }
@@ -117,16 +126,17 @@ export async function queueUserEmail(input: {
   userId: string;
   to: string;
   name: string;
-  template: 'welcome' | 'test' | 'enquiry-received';
+  template: "welcome" | "test" | "enquiry-received";
   payload?: Record<string, unknown>;
 }): Promise<{ log: EmailLog; queued: boolean }> {
-  const serviceName = typeof input.payload?.service === 'string' ? input.payload.service : '';
+  const serviceName =
+    typeof input.payload?.service === "string" ? input.payload.service : "";
   const subject =
-    input.template === 'welcome'
+    input.template === "welcome"
       ? `Welcome to Prowider, ${input.name}!`
-      : input.template === 'enquiry-received'
-        ? `New enquiry received${serviceName ? `: ${serviceName}` : ''}`
-        : 'Prowider test email';
+      : input.template === "enquiry-received"
+        ? `New enquiry received${serviceName ? `: ${serviceName}` : ""}`
+        : "Prowider test email";
   const log = await db.emailLog.create({
     data: {
       userId: input.userId,
@@ -138,7 +148,7 @@ export async function queueUserEmail(input: {
   });
   const queued = await enqueueEmailLog(log.id);
   const current = queued
-    ? (await db.emailLog.findUnique({ where: { id: log.id } })) ?? log
+    ? ((await db.emailLog.findUnique({ where: { id: log.id } })) ?? log)
     : log;
   return { log: current, queued };
 }
@@ -146,7 +156,7 @@ export async function queueUserEmail(input: {
 export async function listUserEmails(userId: string) {
   const logs = await db.emailLog.findMany({
     where: { userId },
-    orderBy: { createdAt: 'desc' },
+    orderBy: { createdAt: "desc" },
     take: 25,
   });
   return logs.map((log) => ({
@@ -166,11 +176,14 @@ export async function listUserEmails(userId: string) {
  * Re-enqueues user emails that were written to the database while Redis was unavailable
  * (for example during a short Redis restart). Called by the notification loop.
  */
-export async function flushPendingEmailLogs(limit = 50): Promise<{ processed: number; queued: number }> {
-  if (!isEmailQueueConfigured() || !smtpConfig()) return { processed: 0, queued: 0 };
+export async function flushPendingEmailLogs(
+  limit = 50,
+): Promise<{ processed: number; queued: number }> {
+  if (!isEmailQueueConfigured() || !smtpConfig())
+    return { processed: 0, queued: 0 };
   const logs = await db.emailLog.findMany({
-    where: { status: 'PENDING', attempts: 0 },
-    orderBy: { createdAt: 'asc' },
+    where: { status: "PENDING", attempts: 0 },
+    orderBy: { createdAt: "asc" },
     take: limit,
     select: { id: true },
   });
@@ -185,14 +198,16 @@ export async function flushPendingEmailLogs(limit = 50): Promise<{ processed: nu
  * Adds a provider lead notification to the BullMQ email queue. The notification row is
  * claimed (status QUEUED) by processNotificationJobs before this is called.
  */
-export async function enqueueProviderNotification(notificationId: string): Promise<boolean> {
+export async function enqueueProviderNotification(
+  notificationId: string,
+): Promise<boolean> {
   const queue = getEmailQueue();
   if (!queue) return false;
   try {
     await withTimeout(
       queue.add(
-        'provider-notification',
-        { kind: 'provider-notification', notificationId },
+        "provider-notification",
+        { kind: "provider-notification", notificationId },
         { jobId: `notification-${notificationId}-${Date.now()}` },
       ),
       6_000,
@@ -200,9 +215,9 @@ export async function enqueueProviderNotification(notificationId: string): Promi
     return true;
   } catch (error) {
     console.error(
-      'Unable to enqueue provider notification',
+      "Unable to enqueue provider notification",
       notificationId,
-      error instanceof Error ? error.message : 'unknown',
+      error instanceof Error ? error.message : "unknown",
     );
     return false;
   }
@@ -210,22 +225,25 @@ export async function enqueueProviderNotification(notificationId: string): Promi
 
 function escapeHtml(value: string): string {
   return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function appUrl(): string {
-  return (process.env.APP_URL ?? 'http://localhost:3000').replace(/\/+$/, '');
+  return (process.env.APP_URL ?? "http://localhost:3000").replace(/\/+$/, "");
 }
 
-async function recordEmailFailure(logId: string, message: string): Promise<void> {
+async function recordEmailFailure(
+  logId: string,
+  message: string,
+): Promise<void> {
   await db.emailLog.update({
     where: { id: logId },
     data: {
-      status: 'FAILED',
+      status: "FAILED",
       attempts: { increment: 1 },
       lastError: message.slice(0, 500),
       sentAt: null,
@@ -238,53 +256,60 @@ async function deliverUserEmail(logId: string): Promise<{ status: string }> {
     where: { id: logId },
     include: { user: { select: { name: true } } },
   });
-  if (!log) return { status: 'SKIPPED' };
-  if (log.status === 'SENT') return { status: 'SKIPPED' };
+  if (!log) return { status: "SKIPPED" };
+  if (log.status === "SENT") return { status: "SKIPPED" };
 
   const config = smtpConfig();
   if (!config) {
-    await recordEmailFailure(log.id, 'SMTP is not configured');
-    throw new Error('SMTP is not configured');
+    await recordEmailFailure(log.id, "SMTP is not configured");
+    throw new Error("SMTP is not configured");
   }
 
-  const name = log.user?.name?.trim() || log.to.split('@')[0];
+  const name = log.user?.name?.trim() || log.to.split("@")[0];
   const base = appUrl();
   const accountUrl = `${base}/account`;
   const loginUrl = `${base}/login`;
   const dashboardUrl = `${base}/dashboard`;
   const payload = (log.payload ?? {}) as Record<string, unknown>;
-  const payloadText = (key: string) => (typeof payload[key] === 'string' ? payload[key] : '');
+  const payloadText = (key: string) =>
+    typeof payload[key] === "string" ? payload[key] : "";
   const providerNames = Array.isArray(payload.providers)
-    ? payload.providers.filter((value): value is string => typeof value === 'string')
+    ? payload.providers.filter(
+        (value): value is string => typeof value === "string",
+      )
     : [];
 
   let subject: string;
   let text: string;
   let html: string;
 
-  if (log.template === 'enquiry-received') {
-    const service = payloadText('service') || 'Service request';
-    const status = payloadText('status') || 'Registered';
-    const customer = payloadText('customer');
-    const city = payloadText('city');
+  if (log.template === "enquiry-received") {
+    const service = payloadText("service") || "Service request";
+    const status = payloadText("status") || "Registered";
+    const customer = payloadText("customer");
+    const city = payloadText("city");
     const summary = [
-      customer ? `Customer: ${customer}` : '',
+      customer ? `Customer: ${customer}` : "",
       `Service: ${service}`,
-      city ? `City: ${city}` : '',
+      city ? `City: ${city}` : "",
       `Status: ${status}`,
-      providerNames.length ? `Assigned providers: ${providerNames.join(', ')}` : '',
+      providerNames.length
+        ? `Assigned providers: ${providerNames.join(", ")}`
+        : "",
     ].filter(Boolean);
     subject = log.subject || `New enquiry received: ${service}`;
-    text = `Hi ${name},\n\nYour enquiry has been received by Prowider.\n\n${summary.join('\n')}\n\nView the live dashboard: ${dashboardUrl}\nYour account: ${accountUrl}\n`;
+    text = `Hi ${name},\n\nYour enquiry has been received by Prowider.\n\n${summary.join("\n")}\n\nView the live dashboard: ${dashboardUrl}\nYour account: ${accountUrl}\n`;
     html = `<p>Hi ${escapeHtml(name)},</p><p>Your enquiry has been received by Prowider.</p><ul>${summary
       .map((line) => `<li>${escapeHtml(line)}</li>`)
-      .join('')}</ul><p><a href="${escapeHtml(dashboardUrl)}">View the live dashboard</a> &middot; <a href="${escapeHtml(accountUrl)}">Your account</a></p>`;
-  } else if (log.template === 'welcome') {
+      .join(
+        "",
+      )}</ul><p><a href="${escapeHtml(dashboardUrl)}">View the live dashboard</a> &middot; <a href="${escapeHtml(accountUrl)}">Your account</a></p>`;
+  } else if (log.template === "welcome") {
     subject = `Welcome to Prowider, ${name}!`;
     text = `Hi ${name},\n\nYour Prowider account has been created for ${log.to}.\n\nSign in: ${loginUrl}\nYour account and email delivery history: ${accountUrl}\n\nIf you did not create this account, you can ignore this email.\n`;
     html = `<p>Hi ${escapeHtml(name)},</p><p>Your Prowider account has been created for <strong>${escapeHtml(log.to)}</strong>.</p><p><a href="${escapeHtml(loginUrl)}">Sign in</a> &middot; <a href="${escapeHtml(accountUrl)}">View your account</a></p><p>If you did not create this account, you can ignore this email.</p>`;
   } else {
-    subject = 'Prowider test email';
+    subject = "Prowider test email";
     text = `Hi ${name},\n\nThis is a test email from Prowider. BullMQ queued and delivered this message using your SMTP configuration.\n\nYour account: ${accountUrl}\n`;
     html = `<p>Hi ${escapeHtml(name)},</p><p>This is a test email from Prowider. BullMQ queued and delivered this message using your SMTP configuration.</p><p><a href="${escapeHtml(accountUrl)}">Open your account page</a></p>`;
   }
@@ -300,17 +325,17 @@ async function deliverUserEmail(logId: string): Promise<{ status: string }> {
     await db.emailLog.update({
       where: { id: log.id },
       data: {
-        status: 'SENT',
+        status: "SENT",
         attempts: { increment: 1 },
         lastError: null,
         sentAt: new Date(),
       },
     });
-    return { status: 'SENT' };
+    return { status: "SENT" };
   } catch (error) {
     await recordEmailFailure(
       log.id,
-      error instanceof Error ? error.message : 'Delivery failed',
+      error instanceof Error ? error.message : "Delivery failed",
     );
     throw error;
   }
@@ -327,7 +352,7 @@ async function recordProviderFailure(
       // Keep the row claimed as QUEUED while BullMQ still has retry attempts left.
       // Otherwise the 60-second poller could enqueue a second job for the same
       // notification and the provider could receive duplicate emails.
-      status: finalAttempt ? 'FAILED' : 'QUEUED',
+      status: finalAttempt ? "FAILED" : "QUEUED",
       attempts: { increment: 1 },
       lastError: message.slice(0, 500),
       ...(finalAttempt ? { queuedAt: null } : {}),
@@ -349,30 +374,33 @@ async function deliverProviderNotification(
       },
     },
   });
-  if (!current) return { status: 'SKIPPED' };
-  if (current.status === 'SENT' || current.assignment.enquiry.status !== 'Registered') {
-    if (current.status === 'QUEUED') {
+  if (!current) return { status: "SKIPPED" };
+  if (
+    current.status === "SENT" ||
+    current.assignment.enquiry.status !== "Registered"
+  ) {
+    if (current.status === "QUEUED") {
       await db.notification.update({
         where: { id: current.id },
-        data: { status: 'PENDING', queuedAt: null },
+        data: { status: "PENDING", queuedAt: null },
       });
     }
-    return { status: 'SKIPPED' };
+    return { status: "SKIPPED" };
   }
   if (current.attempts >= 5) {
     // A duplicate/leftover job after the five-attempt limit must not reset the row.
-    if (current.status !== 'FAILED') {
+    if (current.status !== "FAILED") {
       await db.notification.update({
         where: { id: current.id },
-        data: { status: 'FAILED', queuedAt: null },
+        data: { status: "FAILED", queuedAt: null },
       });
     }
-    return { status: 'SKIPPED' };
+    return { status: "SKIPPED" };
   }
 
   const config = smtpConfig();
   if (!config) {
-    const message = 'SMTP configuration is missing';
+    const message = "SMTP configuration is missing";
     await recordProviderFailure(current.id, message, finalAttempt);
     throw new Error(message);
   }
@@ -388,13 +416,13 @@ async function deliverProviderNotification(
     await db.notification.update({
       where: { id: current.id },
       data: {
-        status: 'FAILED',
+        status: "FAILED",
         attempts: 5,
         lastError: `No registered user or PROVIDER_EMAILS address is linked to Provider ${assignment.providerId}`,
         queuedAt: null,
       },
     });
-    return { status: 'FAILED' };
+    return { status: "FAILED" };
   }
   try {
     await deliverMail(config, {
@@ -404,26 +432,31 @@ async function deliverProviderNotification(
     await db.notification.update({
       where: { id: current.id },
       data: {
-        status: 'SENT',
+        status: "SENT",
         attempts: { increment: 1 },
         lastError: null,
         queuedAt: null,
       },
     });
-    return { status: 'SENT' };
+    return { status: "SENT" };
   } catch (error) {
     await recordProviderFailure(
       current.id,
-      error instanceof Error ? error.message : 'Delivery failed',
+      error instanceof Error ? error.message : "Delivery failed",
       finalAttempt,
     );
     throw error;
   }
 }
 
-async function processEmailJob(job: Job<EmailJobData>): Promise<{ status: string }> {
-  if (job.data.kind === 'provider-notification') {
-    const maxAttempts = typeof job.opts.attempts === 'number' ? job.opts.attempts : JOB_OPTIONS.attempts;
+async function processEmailJob(
+  job: Job<EmailJobData>,
+): Promise<{ status: string }> {
+  if (job.data.kind === "provider-notification") {
+    const maxAttempts =
+      typeof job.opts.attempts === "number"
+        ? job.opts.attempts
+        : JOB_OPTIONS.attempts;
     const finalAttempt = job.attemptsMade + 1 >= maxAttempts;
     return deliverProviderNotification(job.data.notificationId, finalAttempt);
   }
@@ -439,15 +472,22 @@ export function startEmailWorker(): Worker<EmailJobData> | null {
     connection,
     concurrency: 2,
   });
-  emailWorker.on('error', (error) => {
-    console.error('Email worker error', error instanceof Error ? error.message : 'unknown');
+  emailWorker.on("error", (error) => {
+    console.error(
+      "Email worker error",
+      error instanceof Error ? error.message : "unknown",
+    );
   });
-  emailWorker.on('failed', (job, error) => {
-    console.error('Email job failed', job?.id ?? 'unknown', error.message.slice(0, 200));
+  emailWorker.on("failed", (job, error) => {
+    console.error(
+      "Email job failed",
+      job?.id ?? "unknown",
+      error.message.slice(0, 200),
+    );
   });
-  emailWorker.on('completed', (job) => {
-    console.log('Email job completed', job.id);
+  emailWorker.on("completed", (job) => {
+    console.log("Email job completed", job.id);
   });
-  console.log('BullMQ email worker started');
+  console.log("BullMQ email worker started");
   return emailWorker;
 }

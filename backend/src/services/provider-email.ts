@@ -1,6 +1,6 @@
-import type { Prisma } from '@prisma/client';
-import { db } from '../db.js';
-import { providerAddresses } from './email-config.js';
+import type { Prisma } from "@prisma/client";
+import { db } from "../db.js";
+import { providerAddresses } from "./email-config.js";
 
 type ProviderClient = Prisma.TransactionClient | typeof db;
 

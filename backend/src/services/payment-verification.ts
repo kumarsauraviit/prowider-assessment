@@ -56,14 +56,23 @@ export function verifyCheckoutSignature(
     .digest();
   const received = Buffer.from(signature, "hex");
 
-  return received.length === expected.length && crypto.timingSafeEqual(expected, received);
+  return (
+    received.length === expected.length &&
+    crypto.timingSafeEqual(expected, received)
+  );
 }
 
 function gatewayErrorMessage(error: unknown) {
   if (!error || typeof error !== "object") return "Unknown error";
-  const candidate = error as { message?: unknown; error?: { description?: unknown; code?: unknown } };
-  const description = candidate.error?.description ?? candidate.error?.code ?? candidate.message;
-  return typeof description === "string" ? description.slice(0, 200) : "Unknown error";
+  const candidate = error as {
+    message?: unknown;
+    error?: { description?: unknown; code?: unknown };
+  };
+  const description =
+    candidate.error?.description ?? candidate.error?.code ?? candidate.message;
+  return typeof description === "string"
+    ? description.slice(0, 200)
+    : "Unknown error";
 }
 
 // Verifies a Razorpay Checkout success response before changing any database state.
@@ -82,7 +91,8 @@ export async function verifyCheckoutPayment(
     return {
       ok: false,
       status: 400,
-      error: "Provide providerId, razorpay_order_id, razorpay_payment_id and razorpay_signature.",
+      error:
+        "Provide providerId, razorpay_order_id, razorpay_payment_id and razorpay_signature.",
       code: "INVALID_INPUT",
     };
   }
@@ -120,18 +130,26 @@ export async function verifyCheckoutPayment(
   }
   if (
     payment.status === "SUCCESS" &&
-    payment.razorpayPaymentId &&
-    payment.razorpayPaymentId !== input.paymentId
+    payment.razorpayOrderId &&
+    payment.razorpayOrderId !== input.paymentId
   ) {
     return {
       ok: false,
       status: 409,
-      error: "This payment order has already been completed with another payment.",
+      error:
+        "This payment order has already been completed with another payment.",
       code: "ALREADY_PAID",
     };
   }
 
-  if (!verifyCheckoutSignature(input.orderId, input.paymentId, input.signature, keySecret)) {
+  if (
+    !verifyCheckoutSignature(
+      input.orderId,
+      input.paymentId,
+      input.signature,
+      keySecret,
+    )
+  ) {
     return {
       ok: false,
       status: 400,
@@ -145,7 +163,10 @@ export async function verifyCheckoutPayment(
   try {
     remote = await gateway.payments.fetch(input.paymentId);
   } catch (error) {
-    console.error("[payment] Razorpay payment lookup failed:", gatewayErrorMessage(error));
+    console.error(
+      "[payment] Razorpay payment lookup failed:",
+      gatewayErrorMessage(error),
+    );
     return {
       ok: false,
       status: 502,
@@ -162,7 +183,10 @@ export async function verifyCheckoutPayment(
       code: "ORDER_MISMATCH",
     };
   }
-  if (remote.amount !== payment.amount || remote.currency !== payment.currency) {
+  if (
+    remote.amount !== payment.amount ||
+    remote.currency !== payment.currency
+  ) {
     return {
       ok: false,
       status: 400,
@@ -210,7 +234,12 @@ export async function verifyCheckoutPayment(
   }
 
   if (result.outcome === "NOT_FOUND") {
-    return { ok: false, status: 404, error: "Payment record not found.", code: "NOT_FOUND" };
+    return {
+      ok: false,
+      status: 404,
+      error: "Payment record not found.",
+      code: "NOT_FOUND",
+    };
   }
   if (result.outcome === "PROVIDER_MISMATCH") {
     return {
@@ -235,7 +264,8 @@ export async function verifyCheckoutPayment(
     });
     if (
       current?.status !== "SUCCESS" ||
-      (current.razorpayPaymentId && current.razorpayPaymentId !== input.paymentId)
+      (current.razorpayPaymentId &&
+        current.razorpayPaymentId !== input.paymentId)
     ) {
       return {
         ok: false,
@@ -248,7 +278,12 @@ export async function verifyCheckoutPayment(
 
   const snapshot = await providerQuotaSnapshot(payment.providerId);
   if (!snapshot) {
-    return { ok: false, status: 404, error: "Provider not found.", code: "NOT_FOUND" };
+    return {
+      ok: false,
+      status: 404,
+      error: "Provider not found.",
+      code: "NOT_FOUND",
+    };
   }
 
   return {
